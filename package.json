@@ -8,6 +8,7 @@
     "dev": "tsx src/server.ts",
     "build": "tsc",
     "start": "node dist/server.js",
+    "test": "node --import tsx --test test/*.test.ts",
     "fetch-browser": "camoufox-js fetch"
   },
   "dependencies": {

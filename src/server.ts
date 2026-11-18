@@ -3,6 +3,7 @@ import { randomUUID } from 'crypto';
 import { readdirSync, readFileSync } from 'fs';
 import { Camoufox } from 'camoufox-js';
 import { request, type APIRequestContext, type Browser } from 'playwright-core';
+import { photosFromHtml, photosFromRenderedPage, type PhotoScope } from './listing-photos.js';
 
 const app = express();
 app.use(express.json());
@@ -493,139 +494,6 @@ async function paceRedfinRequest(queue: RedfinQueue): Promise<void> {
   lastRedfinLaunchTime[queue] = Date.now();
 }
 
-function findPhotosDeep(obj: any): any[] {
-  if (!obj || typeof obj !== 'object') return [];
-  
-  if (Array.isArray(obj)) {
-    for (const item of obj) {
-      const found = findPhotosDeep(item);
-      if (found.length > 0) return found;
-    }
-  } else {
-    if (typeof obj.href === 'string' && obj.href.includes('rdcpix.com')) {
-      return [obj];
-    }
-    for (const key of Object.keys(obj)) {
-      if (key === 'photos' && Array.isArray(obj[key])) {
-        const first = obj[key][0];
-        if (first && (first.href || first.url)) {
-          return obj[key];
-        }
-      }
-      const found = findPhotosDeep(obj[key]);
-      if (found.length > 0) return found;
-    }
-  }
-  return [];
-}
-
-function extractRealtorPhotos(html: string): string[] {
-  const allMatches = html.match(/https:\/\/[a-z0-9-.]+\.rdcpix\.com\/[^\s"'>\\,;`]+/g) || [];
-  const uniqueMatches = Array.from(new Set(allMatches));
-
-  let subjectKeys: string[] = [];
-  try {
-    const nextMatch = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/i);
-    if (nextMatch) {
-      const parsed = JSON.parse(nextMatch[1]);
-      const details = parsed?.props?.pageProps?.initialReduxState?.propertyDetails;
-      let rawPhotos: any[] = [];
-      if (details) {
-        if (Array.isArray(details.photos)) {
-          rawPhotos = details.photos;
-        } else if (Array.isArray(details.augmented_gallery)) {
-          const allPhotos = details.augmented_gallery.find((g: any) => g.key === 'all_photos');
-          if (allPhotos && Array.isArray(allPhotos.photos)) {
-            rawPhotos = allPhotos.photos;
-          }
-        }
-      }
-
-      if (rawPhotos.length === 0) {
-        rawPhotos = findPhotosDeep(parsed);
-      }
-
-      for (const p of rawPhotos) {
-        const href = p?.href || p?.url;
-        if (typeof href === 'string' && href.includes('rdcpix.com')) {
-          const keyMatch = href.match(/\/([a-f0-9]{32})/i);
-          if (keyMatch) {
-            subjectKeys.push(keyMatch[1]);
-          }
-        }
-      }
-    }
-  } catch (err) {
-    console.warn('[Scraper] Failed to parse __NEXT_DATA__ for Realtor:', (err as Error).message);
-  }
-
-  if (subjectKeys.length === 0) {
-    console.warn('[Scraper] Could not isolate Realtor subject property keys. Discarding to prevent wrong gallery.');
-    return [];
-  }
-
-  // Filter unique matches to only keep URLs that contain one of the subject keys
-  const subjectUrls = uniqueMatches.filter((url) => {
-    return subjectKeys.some((key) => url.toLowerCase().includes(key.toLowerCase()));
-  });
-
-  // Group by unique photo index to select the best resolution
-  const photoGroups: Record<string, string[]> = {};
-  for (const url of subjectUrls) {
-    const baseMatch = url.match(/\/([a-f0-9]{32}l-m\d+)/i);
-    if (baseMatch) {
-      const baseKey = baseMatch[1];
-      if (!photoGroups[baseKey]) {
-        photoGroups[baseKey] = [];
-      }
-      photoGroups[baseKey].push(url);
-    }
-  }
-
-  const bestUrls: string[] = [];
-  for (const baseKey of Object.keys(photoGroups)) {
-    const urls = photoGroups[baseKey];
-    
-    // Choose the best resolution url in order of preference
-    const best = 
-      urls.find(u => u.includes('rd-w1280_h960.webp')) ||
-      urls.find(u => u.includes('rd-w960_h720.webp')) ||
-      urls.find(u => u.includes('od-w640_h480.jpg')) ||
-      urls.find(u => u.includes('rd-w480_h360.webp')) ||
-      urls[0]; // fallback
-      
-    // Automatically rewrite the URL to the high-resolution rd-w1280_h960.webp format
-    let formattedBest = best;
-    if (!best.includes('rd-w1280_h960.webp')) {
-      formattedBest = best.replace(/([a-f0-9]{32}l-m\d+)(?:[^\/]*)$/i, '$1rd-w1280_h960.webp');
-    }
-    bestUrls.push(formattedBest);
-  }
-
-  return bestUrls;
-}
-
-function extractPhotosFromHtml(html: string): string[] {
-  // Normalize escaped slashes (\/) in JSON strings to standard slashes (/) first
-  const normalizedHtml = html.replace(/\\\//g, '/');
-  
-  const redfinMatches = normalizedHtml.match(/https:\/\/ssl\.cdn-redfin\.com\/photo\/[^\s"'>\\,;`]+/g) || [];
-  const zillowMatches = normalizedHtml.match(/https:\/\/photos\.zillowstatic\.com\/fp\/[^\s"'>\\,;`]+/g) || [];
-  const homesMatches = normalizedHtml.match(/https:\/\/[a-z0-9-.]*homes\.com\/[^\s"'>\\,;`]+/g) || [];
-  
-  let realtorMatches: string[] = [];
-  if (normalizedHtml.includes('rdcpix.com')) {
-    realtorMatches = extractRealtorPhotos(normalizedHtml);
-  }
-
-  const photos = [...redfinMatches, ...zillowMatches, ...homesMatches, ...realtorMatches];
-
-  // Clean, de-duplicate, and filter out tracking pixels
-  return Array.from(new Set(photos)).filter(
-    (p) => !p.includes('pixel') && !p.includes('tracking')
-  );
-}
-
 function isCaptchaOrBlockPage(html: string): boolean {
   const lowercase = html.toLowerCase();
   return (
@@ -812,6 +680,9 @@ export interface SaleHistoryEntry {
 
 export interface ScrapeResult {
   photos: string[];
+  // 'listing' when the photos were read from the page's own record of the listing (Zillow, Realtor), 'page' when they
+  // are every photo URL of the site's CDN on the page (src/listing-photos.ts)
+  photoScope: PhotoScope;
   daysOnMarket: number | null;
   listPrice: number | null;
   saleHistory: SaleHistoryEntry[];
@@ -973,16 +844,17 @@ async function scrapeWithBrightData(url: string, attempt: number, trace: Request
       throw new TargetBlockedError(429, 'Target page returned HTTP status 429');
     }
 
-    const photos = extractPhotosFromHtml(html);
-    if (photos.length === 0) {
+    const page = photosFromHtml(html, url);
+    if (page.photos.length === 0 && !page.settled) {
       throw new EmptyPageError('Target page returned block page or no content');
     }
 
-    console.log(`[Scraper] Bright Data Web Unlocker successful. Extracted ${photos.length} photos.`);
+    console.log(`[Scraper] Bright Data Web Unlocker successful. Extracted ${page.photos.length} photos (${page.photoScope}).`);
     const metadata = target === 'redfin' ? extractRedfinMetadata(html) : { daysOnMarket: null, listPrice: null, saleHistory: [] };
     trace.record('brightdata', attempt, 'ok', startedAt);
     return {
-      photos,
+      photos: page.photos,
+      photoScope: page.photoScope,
       ...metadata
     };
   } catch (err) {
@@ -1049,14 +921,15 @@ async function scrapeWithFastGet(
         const html = await response.text();
 
         if (!isCaptchaOrBlockPage(html)) {
-          const photos = extractPhotosFromHtml(html);
-          if (photos.length > 0) {
-            console.log(`[Scraper] Attempt ${attempt}: Layer 1 successful in fast path. Extracted ${photos.length} photos.`);
+          const page = photosFromHtml(html, url);
+          if (page.photos.length > 0 || page.settled) {
+            console.log(`[Scraper] Attempt ${attempt}: Layer 1 successful in fast path. Extracted ${page.photos.length} photos (${page.photoScope}).`);
             const metadata = target === 'redfin' ? extractRedfinMetadata(html) : { daysOnMarket: null, listPrice: null, saleHistory: [] };
             trace.record('fast', attempt, 'ok', startedAt, { status, tokenAgeMs, lane: laneId });
             outcome = 'ok';
             return {
-              photos,
+              photos: page.photos,
+              photoScope: page.photoScope,
               ...metadata
             };
           }
@@ -1169,15 +1042,16 @@ async function scrapePhotosAttempt(
             throw new TargetBlockedError(429, 'Target page returned HTTP status 429');
           }
 
-          const photos = extractPhotosFromHtml(html);
+          const page = photosFromHtml(html, url);
           await context.close();
 
-          if (photos.length > 0) {
-            console.log(`[Scraper] Attempt ${attempt}: Browser-context HTTP GET successful. Extracted ${photos.length} photos.`);
+          if (page.photos.length > 0 || page.settled) {
+            console.log(`[Scraper] Attempt ${attempt}: Browser-context HTTP GET successful. Extracted ${page.photos.length} photos (${page.photoScope}).`);
             const metadata = target === 'redfin' ? extractRedfinMetadata(html) : { daysOnMarket: null, listPrice: null, saleHistory: [] };
             trace.record('browser_request', attempt, 'ok', requestStart, { status });
             return {
-              photos,
+              photos: page.photos,
+              photoScope: page.photoScope,
               ...metadata
             };
           }
@@ -1263,42 +1137,19 @@ async function renderListingPage(
     console.warn(`[Scraper] Attempt ${attempt}: page.evaluate failed (${(evalErr as Error).message}). Extracting directly from html string.`);
   }
 
-  const photos: string[] = [];
+  // Zillow: the listing's record in the HTML and nothing else. Realtor: every source, kept to the listing's key.
+  // Redfin: every Redfin photo URL in any of them (src/listing-photos.ts).
+  const found = photosFromRenderedPage(url, html, result?.scriptTexts ?? [], result?.imgs ?? []);
 
-  if (result) {
-    const fullText = result.scriptTexts.join('\n').replace(/\\\//g, '/');
-    
-    const redfinMatches = fullText.match(/https:\/\/ssl\.cdn-redfin\.com\/photo\/[^\s"'>\\,;`]+/g) || [];
-    const zillowMatches = fullText.match(/https:\/\/photos\.zillowstatic\.com\/fp\/[^\s"'>\\,;`]+/g) || [];
-    const realtorMatches = fullText.match(/https:\/\/[a-z0-9-.]+\.rdcpix\.com\/[^\s"'>\\,;`]+/g) || [];
-
-    photos.push(...redfinMatches, ...zillowMatches, ...realtorMatches);
-
-    result.imgs.forEach((src: string) => {
-      if (!src) return;
-      if (src.includes('ssl.cdn-redfin.com') || src.includes('photos.zillowstatic.com') || src.includes('rdcpix.com')) {
-        photos.push(src);
-      }
-    });
-  }
-
-  // Fallback: also run extractPhotosFromHtml on raw html string
-  const htmlPhotos = extractPhotosFromHtml(html);
-  photos.push(...htmlPhotos);
-
-  // Clean, de-duplicate, and filter out tracking pixels
-  const cleaned = Array.from(new Set(photos)).filter(
-    p => !p.includes('pixel') && !p.includes('tracking')
-  );
-
-  if (cleaned.length === 0) {
+  if (found.photos.length === 0 && !found.settled) {
     throw new EmptyPageError('Target page returned block page or no content');
   }
 
-  console.log(`[Scraper] Attempt ${attempt}: Successfully extracted ${cleaned.length} photos.`);
+  console.log(`[Scraper] Attempt ${attempt}: Successfully extracted ${found.photos.length} photos (${found.photoScope}).`);
   const metadata = target === 'redfin' ? extractRedfinMetadata(html) : { daysOnMarket: null, listPrice: null, saleHistory: [] };
   return {
-    photos: cleaned,
+    photos: found.photos,
+    photoScope: found.photoScope,
     ...metadata
   };
 }
