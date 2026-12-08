@@ -1,9 +1,20 @@
 import express, { Request, Response } from 'express';
-import { randomUUID } from 'crypto';
+import { randomInt, randomUUID } from 'crypto';
 import { readdirSync, readFileSync } from 'fs';
 import { Camoufox } from 'camoufox-js';
-import { request, type APIRequestContext, type Browser } from 'playwright-core';
+import { request, type APIRequestContext, type Browser, type BrowserContext } from 'playwright-core';
 import { photosFromHtml, photosFromRenderedPage, type PhotoScope } from './listing-photos.js';
+import {
+  bandwidthUsedBytes,
+  getPlans,
+  getProxyCredentials,
+  hasWebshareKey,
+  listStaticProxies,
+  replacementsSince,
+  replaceIp,
+  type StaticProxy,
+  type WebsharePlan,
+} from './webshare.js';
 
 const app = express();
 app.use(express.json());
@@ -72,6 +83,15 @@ class TargetBlockedError extends Error {
   constructor(readonly status: number, message: string) {
     super(message);
     this.name = 'TargetBlockedError';
+  }
+}
+
+// Redfin blocked a lane's IP on its homepage: an IP it has flagged gets a CAPTCHA (405) even there. Counts toward
+// replacing the IP; a network error or timeout doesn't.
+class HomepageBlockedError extends TargetBlockedError {
+  constructor(status: number) {
+    super(status, `Redfin answered its homepage with HTTP ${status}${status === 405 ? ' (CAPTCHA)' : ''} on this IP`);
+    this.name = 'HomepageBlockedError';
   }
 }
 
@@ -326,7 +346,7 @@ class RequestTrace {
   error: string | null = null;
   photos: number | null = null;
 
-  constructor(readonly endpoint: '/scrape' | '/fetch', readonly url: string, readonly site: string) {}
+  constructor(readonly endpoint: '/scrape' | '/fetch' | '/probe', readonly url: string, readonly site: string) {}
 
   record(layer: string, attempt: number, result: StepResult, startedAt: number, extra: StepExtra = {}) {
     const step: TraceStep = { layer, attempt, result, ms: Date.now() - startedAt, ...extra };
@@ -1359,6 +1379,30 @@ const FRESH_TOKEN_BLOCK_MS = 60 * 1000; // a token blocked this soon after it ar
 
 type LaneOutcome = 'ok' | 'blocked' | 'error';
 
+// isp: one IP of the Webshare ISP plan, listed by its API. residential: a sticky session on the residential plan, the
+// backup when too few ISP IPs work. static: a fixed IP from PROXY_URL's "-us-N" usernames, when the API isn't available.
+type LaneKind = 'isp' | 'residential' | 'static';
+
+function envNumber(name: string, fallback: number): number {
+  const value = process.env[name];
+  if (value === undefined) return fallback;
+  const n = Number(value);
+  if (Number.isFinite(n) && n >= 0) return n;
+  console.warn(`[Redfin] ${name}="${value}" is not a number. Using ${fallback}.`);
+  return fallback;
+}
+
+// An IP is replaced once Redfin has flagged it REDFIN_FLAG_COUNT times in a row, over at least REDFIN_FLAG_MIN_MS
+// (shorter only for tests): an IP's standing with Redfin can change within the hour (2026-10-27), so one CAPTCHA
+// doesn't spend one of the plan's replacements
+const REDFIN_FLAG_COUNT = 3;
+const REDFIN_FLAG_MIN_MS = envNumber('REDFIN_FLAG_MIN_MS', 15 * 60 * 1000);
+
+// Shown on the public /health without the third number of each IP
+function maskIp(ip: string | null): string | null {
+  return ip === null ? null : ip.replace(/^(\d+\.\d+\.)\d+(\.\d+)$/, '$1*$2');
+}
+
 // One Redfin lane: a fixed proxy IP, and the session cookies (above all the AWS WAF token) obtained through it.
 // Redfin's firewall cancels a token it sees from more than a couple of IPs within 5 minutes (AWS WAF Bot Control,
 // TGT_TokenReuseIp), so a lane's token is only ever sent through the lane's own proxy. Measured 2026-10-27: one token
@@ -1378,8 +1422,41 @@ class RedfinLane {
   private tokenUses = 0;
   private counts: Record<LaneOutcome, number> = { ok: 0, blocked: 0, error: 0 };
   private lastBlockAt: number | null = null;
+  // Signs Redfin has flagged this IP: a refresh blocked on the homepage, or a fresh token blocked on a search. Cleared
+  // when a request gets through. Network errors and timeouts don't count: those are the proxy's, and Webshare replaces
+  // a dead proxy itself.
+  private flagCount = 0;
+  private firstFlagAt: number | null = null;
+  // Set when the lane leaves the pool (its IP was replaced, or a residential session dropped); requests already out on
+  // it finish
+  retired = false;
+  // When replacing this lane's IP was last tried, so a failed attempt isn't repeated every minute
+  replaceTriedAt: number | null = null;
 
-  constructor(readonly id: number, readonly proxy: ProxySettings | undefined) {}
+  constructor(
+    readonly id: number,
+    readonly proxy: ProxySettings | undefined,
+    readonly kind: LaneKind = 'static',
+    readonly ip: string | null = null
+  ) {}
+
+  flags(): number {
+    return this.flagCount;
+  }
+
+  // Flagged long enough to be worth replacing
+  flagged(): boolean {
+    return this.flagCount >= REDFIN_FLAG_COUNT && this.firstFlagAt !== null && Date.now() - this.firstFlagAt >= REDFIN_FLAG_MIN_MS;
+  }
+
+  refreshFailures(): number {
+    return this.failures;
+  }
+
+  // No token, not refreshing and not backing off: a refresh now would retest the IP
+  readyToRetest(): boolean {
+    return !this.hasToken() && this.refreshing === null && Date.now() >= this.nextRefreshAt;
+  }
 
   cookieHeader(): string | undefined {
     if (this.cookies.size === 0) return undefined;
@@ -1440,6 +1517,8 @@ class RedfinLane {
   markWorked(): void {
     this.failures = 0;
     this.nextRefreshAt = 0;
+    this.flagCount = 0;
+    this.firstFlagAt = null;
   }
 
   // After a block. A token blocked within FRESH_TOKEN_BLOCK_MS of arriving means refreshing isn't helping,
@@ -1449,7 +1528,10 @@ class RedfinLane {
     this.cookies.delete('aws-waf-token');
     this.tokenReceivedAt = null;
     this.tokenUses = 0;
-    if (age !== null && age < FRESH_TOKEN_BLOCK_MS) this.recordFailure();
+    if (age !== null && age < FRESH_TOKEN_BLOCK_MS) {
+      this.recordFailure();
+      this.recordFlag();
+    }
   }
 
   // Cookies from a browser context on this lane's IP; returns whether an aws-waf-token was among them
@@ -1492,6 +1574,7 @@ class RedfinLane {
     const startedAt = Date.now();
     this.refreshing = this.loadHomepage().then((failure) => {
       if (failure) this.recordFailure();
+      if (failure instanceof HomepageBlockedError) this.recordFlag();
       this.refreshing = null;
       const result = failure ? classifyError(failure).result : 'ok';
       const ms = Date.now() - startedAt;
@@ -1499,10 +1582,13 @@ class RedfinLane {
       console.log(JSON.stringify({
         msg: 'cookie_refresh',
         lane: this.id,
+        kind: this.kind,
+        ip: this.ip,
         result,
         ms,
         error: failure ? errorDetail(failure) : null,
         failures: this.failures,
+        flags: this.flagCount,
         backoffSec: Math.max(0, Math.ceil((this.nextRefreshAt - Date.now()) / 1000)),
       }));
       return failure;
@@ -1511,7 +1597,7 @@ class RedfinLane {
   }
 
   refreshInBackground(): void {
-    if (this.refreshing || Date.now() < this.nextRefreshAt) return;
+    if (this.retired || this.refreshing || Date.now() < this.nextRefreshAt) return;
     void this.refresh();
   }
 
@@ -1519,6 +1605,10 @@ class RedfinLane {
     const age = this.tokenAgeMs();
     return {
       lane: this.id,
+      kind: this.kind,
+      ip: maskIp(this.ip),
+      flags: this.flagCount,
+      flaggedSecAgo: this.firstFlagAt === null ? null : Math.round((Date.now() - this.firstFlagAt) / 1000),
       hasToken: this.hasToken(),
       tokenAgeSec: age === null ? null : Math.round(age / 1000),
       tokenUses: this.tokenUses,
@@ -1536,6 +1626,11 @@ class RedfinLane {
   private tokenReceived(): void {
     this.tokenReceivedAt = Date.now();
     this.tokenUses = 0;
+  }
+
+  private recordFlag(): void {
+    this.flagCount++;
+    this.firstFlagAt ??= Date.now();
   }
 
   private recordFailure(): void {
@@ -1560,6 +1655,7 @@ class RedfinLane {
 
   private async readToken(browser: Browser): Promise<Error | null> {
     const context = await browser.newContext();
+    if (this.kind === 'residential') await loadOnlyTokenRequests(context);
     const page = await context.newPage();
     const response = await page.goto('https://www.redfin.com', { waitUntil: 'domcontentloaded', timeout: 20000 });
     // An IP Redfin has flagged gets a CAPTCHA (405) even on the homepage. A token still appears there, but it opens
@@ -1567,7 +1663,7 @@ class RedfinLane {
     // page solves itself.
     const status = response?.status() ?? 0;
     if (status === 403 || status === 405 || status === 429) {
-      return new Error(`Redfin answered its homepage with HTTP ${status}${status === 405 ? ' (CAPTCHA)' : ''} on this IP`);
+      return new HomepageBlockedError(status);
     }
 
     // The token is set by a script shortly after the page loads, so wait for the cookie itself
@@ -1587,11 +1683,42 @@ class RedfinLane {
   }
 }
 
-// Webshare gives a fixed IP when the username ends in a number instead of "rotate". The plan has 6: -us-1 to -us-6
-// answered and -us-7 and up didn't (2026-10-27). REDFIN_PROXY_LANES overrides the count.
-const REDFIN_LANES_DEFAULT = 6;
+// A residential lane's token refresh loads only what the token needs: Redfin's own page and AWS WAF's challenge
+// scripts, without images, styles, fonts or media. The residential plan is metered by the GB (1 GB a month). Measured
+// 2026-12-08 through residential IPs (Playwright's request sizes): 0.85-0.91 MB this way against 5.7 MB in full, and
+// the token still opened an actives search (133 homes) from the same IP.
+const TRIMMED_RESOURCE_TYPES = new Set(['image', 'stylesheet', 'font', 'media']);
 
-function redfinLaneProxies(): (ProxySettings | undefined)[] {
+async function loadOnlyTokenRequests(context: BrowserContext): Promise<void> {
+  await context.route('**/*', (route) => {
+    const req = route.request();
+    let host = '';
+    try {
+      host = new URL(req.url()).hostname;
+    } catch {
+      // not a URL the token needs
+    }
+    const needed = (host === 'www.redfin.com' || host.endsWith('.awswaf.com')) && !TRIMMED_RESOURCE_TYPES.has(req.resourceType());
+    return needed ? route.continue() : route.abort();
+  });
+}
+
+// REDFIN_PROXY_LANES caps how many lanes there are; without it, every IP on the ISP plan is a lane
+const REDFIN_LANES_CAP: number | null = (() => {
+  const configured = process.env.REDFIN_PROXY_LANES;
+  if (configured === undefined) return null;
+  const n = Number(configured);
+  if (Number.isInteger(n) && n >= 1 && n <= 100) return n;
+  console.warn(`[Redfin] REDFIN_PROXY_LANES="${configured}" is not a whole number from 1 to 100, so it's ignored.`);
+  return null;
+})();
+
+// Lanes from PROXY_URL, used only when Webshare's API isn't available. Webshare gives a fixed IP when the username ends
+// in a number instead of "rotate": "-us-N" is the Nth IP in the plan's list. That order isn't fixed (Webshare replaces
+// IPs itself), so the API's list is preferred.
+const REDFIN_PROXY_URL_LANES_DEFAULT = 6;
+
+function proxyUrlLaneProxies(): (ProxySettings | undefined)[] {
   const proxy = LAUNCH_OPTIONS.proxy as ProxySettings | undefined;
   if (!proxy) return [undefined];
   const username = proxy.username ?? '';
@@ -1599,40 +1726,370 @@ function redfinLaneProxies(): (ProxySettings | undefined)[] {
     console.warn('[Redfin] PROXY_URL is not a Webshare "-rotate" username, so Redfin runs on one lane through the proxy as configured. If that proxy changes IPs, Redfin will cancel the lane\'s token.');
     return [{ ...proxy }];
   }
-  let count = REDFIN_LANES_DEFAULT;
-  const configured = process.env.REDFIN_PROXY_LANES;
-  if (configured !== undefined) {
-    const n = Number(configured);
-    if (Number.isInteger(n) && n >= 1 && n <= 100) count = n;
-    else console.warn(`[Redfin] REDFIN_PROXY_LANES="${configured}" is not a whole number from 1 to 100. Using ${REDFIN_LANES_DEFAULT}.`);
-  }
+  const count = REDFIN_LANES_CAP ?? REDFIN_PROXY_URL_LANES_DEFAULT;
   return Array.from({ length: count }, (_, i) => ({ ...proxy, username: username.replace(/rotate$/i, String(i + 1)) }));
 }
 
-const redfinLanes = redfinLaneProxies().map((proxy, i) => new RedfinLane(i + 1, proxy));
-console.log(`[Redfin] ${redfinLanes.length} lane(s): ${redfinLanes.map((l) => l.proxy?.username ?? 'no proxy').join(', ')}`);
-// Every lane gets its token at startup, one at a time, so a flagged IP is found (and backed off) before a request waits
-// on it: on 2026-10-27, 3 of the 6 IPs got a CAPTCHA on the homepage, and the first searches waited 28s finding that out
-for (const lane of redfinLanes) lane.refreshInBackground();
+function staticProxySettings(p: StaticProxy): ProxySettings {
+  return { server: `http://${p.ip}:${p.port}`, username: p.username, password: p.password };
+}
+
+function sameProxy(a: ProxySettings | undefined, b: ProxySettings): boolean {
+  return a !== undefined && a.server === b.server && a.username === b.username && a.password === b.password;
+}
+
+const LANE_SYNC_MS = 10 * 60 * 1000; // re-read Webshare's plans, IPs and bandwidth
+const LANE_MAINTAIN_MS = 60 * 1000; // retest, replace, residential in or out
+const LANE_STARTUP_API_MS = 20 * 1000; // past this, the server starts on PROXY_URL lanes and switches when the API answers
+// While the lanes get their first tokens (about 7s each, one at a time), too few with one isn't a failure
+const LANE_STARTUP_GRACE_MS = 3 * 60 * 1000;
+// Replacing: at most this many a day, whatever the plan has left (10 a month), and a failed attempt for an IP is retried
+// after an hour
+const REPLACEMENTS_PER_DAY_MAX = 4;
+const REPLACE_RETRY_MS = 60 * 60 * 1000;
+// Fewer ISP lanes with a token than this brings in residential lanes, which stay until this many more have one again
+const MIN_ISP_LANES_WITH_TOKEN = 3;
+const RESIDENTIAL_OFF_AT = 5;
+const RESIDENTIAL_LANES = 2;
+// Each new session costs a token refresh (about 0.8 MB), so a runaway can't use up the plan
+const RESIDENTIAL_SESSIONS_PER_HOUR_MAX = 20;
+const RESIDENTIAL_SERVER = 'http://p.webshare.io:80';
+const BANDWIDTH_WARN_SHARE = 0.8;
+const API_FAILING_WARN_MS = 30 * 60 * 1000;
+// Tests only: keep residential lanes in use
+const FORCE_RESIDENTIAL = process.env.REDFIN_FORCE_RESIDENTIAL === '1';
+
+// Real replacements happen only on Railway (or with REDFIN_AUTO_REPLACE=on): a server run anywhere else shares the
+// same plan, so it dry-runs, which spends nothing. REDFIN_AUTO_REPLACE=off turns replacing off.
+type ReplaceMode = 'on' | 'dry-run' | 'off';
+const REPLACE_MODE: ReplaceMode = (() => {
+  const configured = process.env.REDFIN_AUTO_REPLACE;
+  if (configured === 'on' || configured === 'dry-run' || configured === 'off') return configured;
+  if (configured !== undefined) console.warn(`[Redfin] REDFIN_AUTO_REPLACE="${configured}" isn't on, dry-run or off, so it's ignored.`);
+  return process.env.RAILWAY_ENVIRONMENT ? 'on' : 'dry-run';
+})();
+
+interface ReplacementRecord {
+  ip: string;
+  lane: number;
+  at: number;
+  dryRun: boolean;
+  state: string;
+  error: string | null;
+}
+
+// The Redfin lanes in use. With WEBSHARE_API_KEY, one lane per IP on the Webshare ISP plan, kept in step with the plan:
+// an IP Redfin keeps flagging is replaced through the API, the new IP becomes a new lane, and when too few ISP IPs work,
+// residential sticky sessions stand in. Without the key (or while the API is down at startup), lanes come from PROXY_URL.
+class LanePool {
+  private lanes: RedfinLane[] = [];
+  private nextId = 1;
+  private started = false;
+  private syncing = false;
+  private maintaining = false;
+  source: 'webshare' | 'proxy_url' = 'proxy_url';
+  massFailure = false;
+  private ispPlan: WebsharePlan | null = null;
+  private residentialPlan: WebsharePlan | null = null;
+  private residentialCreds: { username: string; password: string } | null = null;
+  private apiFailure: { since: number; error: string } | null = null;
+  private replacing: RedfinLane | null = null;
+  private replacements: ReplacementRecord[] = [];
+  private residentialStarts: number[] = [];
+  private bandwidth: { plan: 'isp' | 'residential'; usedBytes: number; limitBytes: number }[] = [];
+  private bandwidthAt: number | null = null;
+  private readonly startedAt = Date.now();
+
+  active(): RedfinLane[] {
+    return this.lanes;
+  }
+
+  private starting(): boolean {
+    return Date.now() - this.startedAt < LANE_STARTUP_GRACE_MS;
+  }
+
+  // Every lane then gets its token, one at a time, so a flagged IP is found (and backed off) before a request waits on
+  // it: on 2026-10-27, 3 of the 6 IPs got a CAPTCHA on the homepage, and the first searches waited 28s finding that out
+  async start(): Promise<void> {
+    if (hasWebshareKey()) {
+      let timer: NodeJS.Timeout | undefined;
+      const gaveUp = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`Webshare's API didn't answer within ${LANE_STARTUP_API_MS / 1000}s`)), LANE_STARTUP_API_MS);
+      });
+      try {
+        await Promise.race([this.syncWithWebshare(), gaveUp]);
+      } catch (err) {
+        this.noteApiFailure(err);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+    if (this.lanes.length === 0) {
+      for (const proxy of proxyUrlLaneProxies()) this.add('static', proxy, null);
+      console.warn(`[Redfin] Lanes come from PROXY_URL: ${hasWebshareKey() ? "Webshare's API didn't answer" : 'WEBSHARE_API_KEY is not set'}`);
+    }
+    console.log(`[Redfin] ${this.lanes.length} lane(s) from ${this.source}: ${this.lanes.map((l) => l.ip ?? l.proxy?.username ?? 'no proxy').join(', ')}. Replacing flagged IPs: ${REPLACE_MODE}`);
+    this.started = true;
+    for (const lane of this.lanes) lane.refreshInBackground();
+    setInterval(() => void this.sync(), LANE_SYNC_MS).unref();
+    setInterval(() => void this.maintain(), LANE_MAINTAIN_MS).unref();
+    void this.readBandwidth().catch((err) => this.noteApiFailure(err));
+  }
+
+  // Re-reads the plans, the ISP plan's IPs and bandwidth used
+  async sync(): Promise<void> {
+    if (!hasWebshareKey() || this.syncing) return;
+    this.syncing = true;
+    try {
+      await this.syncWithWebshare();
+      await this.readBandwidth();
+    } catch (err) {
+      this.noteApiFailure(err);
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  private async syncWithWebshare(): Promise<void> {
+    const plans = await getPlans();
+    this.ispPlan = plans.isp;
+    this.residentialPlan = plans.residential;
+    if (plans.residential && !this.residentialCreds) this.residentialCreds = await getProxyCredentials(plans.residential.id);
+    if (plans.isp) {
+      const proxies = await listStaticProxies(plans.isp.id);
+      if (proxies.length > 0) this.matchIspLanes(proxies);
+    }
+    this.apiFailure = null;
+  }
+
+  // One lane per listed IP: a new IP becomes a lane, and a lane whose IP has left the plan (replaced, by us or by
+  // Webshare) is retired
+  private matchIspLanes(proxies: StaticProxy[]): void {
+    const listed = new Map(proxies.map((p) => [p.ip, p]));
+    for (const lane of [...this.lanes]) {
+      if (lane.kind === 'static') {
+        this.retire(lane, "Webshare's API lists the IPs now");
+      } else if (lane.kind === 'isp') {
+        const p = listed.get(lane.ip ?? '');
+        if (!p) this.retire(lane, 'no longer on the Webshare plan');
+        else if (!sameProxy(lane.proxy, staticProxySettings(p))) this.retire(lane, 'its port or credentials changed');
+      }
+    }
+    this.source = 'webshare';
+    const have = new Set(this.lanes.filter((l) => l.kind === 'isp').map((l) => l.ip));
+    for (const p of proxies) {
+      if (have.has(p.ip)) continue;
+      if (REDFIN_LANES_CAP !== null && this.lanes.filter((l) => l.kind === 'isp').length >= REDFIN_LANES_CAP) break;
+      const lane = this.add('isp', staticProxySettings(p), p.ip);
+      if (this.started) lane.refreshInBackground();
+    }
+  }
+
+  // Every minute: retest one lane that has no token, bring residential lanes in or out, and replace an IP Redfin keeps
+  // flagging
+  async maintain(): Promise<void> {
+    if (this.maintaining) return;
+    this.maintaining = true;
+    try {
+      if (!this.lanes.some((l) => l.isRefreshing())) {
+        const next = this.lanes.filter((l) => l.readyToRetest()).sort((a, b) => a.lastPickedAt - b.lastPickedAt)[0];
+        next?.refreshInBackground();
+      }
+
+      // Half or more of the IPs flagged at once isn't the IPs (Redfin changed something, or a bug here), so no
+      // replacement is spent on it; residential lanes carry the traffic instead
+      const isp = this.lanes.filter((l) => l.kind === 'isp');
+      const withFlags = isp.filter((l) => l.flags() > 0 && !l.hasToken());
+      this.massFailure = isp.length >= 4 && withFlags.length * 2 >= isp.length;
+      this.balanceResidential();
+
+      if (REPLACE_MODE === 'off' || this.massFailure || this.replacing !== null || !this.ispPlan) return;
+      const due = isp
+        .filter((l) => l.flagged() && (l.replaceTriedAt === null || Date.now() - l.replaceTriedAt >= REPLACE_RETRY_MS))
+        .sort((a, b) => b.flags() - a.flags());
+      if (due.length === 0) return;
+      if (REPLACE_MODE === 'on') {
+        if (this.ispPlan.proxy_replacements_available <= 0) return;
+        const lastDay = await replacementsSince(this.ispPlan.id, Date.now() - 24 * 60 * 60 * 1000);
+        if (lastDay >= REPLACEMENTS_PER_DAY_MAX) return;
+      }
+      // Takes up to 5 minutes; the next ticks go on meanwhile, and this.replacing keeps it to one at a time
+      void this.replace(due[0]);
+    } catch (err) {
+      this.noteApiFailure(err);
+    } finally {
+      this.maintaining = false;
+    }
+  }
+
+  private async replace(lane: RedfinLane): Promise<void> {
+    const plan = this.ispPlan!;
+    const ip = lane.ip!;
+    const dryRun = REPLACE_MODE !== 'on';
+    const record: ReplacementRecord = { ip, lane: lane.id, at: Date.now(), dryRun, state: 'started', error: null };
+    this.replacements = [...this.replacements, record].slice(-20);
+    this.replacing = lane;
+    lane.replaceTriedAt = Date.now();
+    console.log(JSON.stringify({ msg: 'ip_replace', lane: lane.id, ip, dryRun, flags: lane.flags(), state: 'started' }));
+    try {
+      const r = await replaceIp(plan.id, ip, dryRun);
+      record.state = r.state;
+      if (r.state === 'failed') record.error = `${r.error_code ?? 'error'}: ${r.error ?? ''}`.slice(0, 200);
+      console.log(JSON.stringify({ msg: 'ip_replace', lane: lane.id, ip, dryRun, state: r.state, removed: r.proxies_removed, added: r.proxies_added, error: record.error }));
+      // The new IP comes in as a new lane and gets its token; the old lane is retired
+      if (!dryRun) await this.syncWithWebshare();
+    } catch (err) {
+      record.state = 'error';
+      record.error = errorDetail(err);
+      this.noteApiFailure(err);
+    } finally {
+      this.replacing = null;
+    }
+  }
+
+  private balanceResidential(): void {
+    const ispWithToken = this.lanes.filter((l) => l.kind !== 'residential' && l.hasToken()).length;
+    let residential = this.lanes.filter((l) => l.kind === 'residential');
+    if (!FORCE_RESIDENTIAL && ispWithToken >= RESIDENTIAL_OFF_AT) {
+      for (const lane of residential) this.retire(lane, `${ispWithToken} ISP lanes have a token again`);
+      return;
+    }
+    const needed = FORCE_RESIDENTIAL || residential.length > 0 || (!this.starting() && ispWithToken < MIN_ISP_LANES_WITH_TOKEN);
+    if (!needed) return;
+    // A blocked residential IP is dropped for a new session at once: a session costs nothing but its bandwidth
+    for (const lane of residential) {
+      if (lane.flags() > 0) this.retire(lane, 'Redfin blocked this residential IP');
+      else if (lane.refreshFailures() >= 2) this.retire(lane, 'two token refreshes in a row failed');
+    }
+    residential = this.lanes.filter((l) => l.kind === 'residential');
+    const hourAgo = Date.now() - 60 * 60 * 1000;
+    this.residentialStarts = this.residentialStarts.filter((t) => t > hourAgo);
+    while (residential.length < RESIDENTIAL_LANES && this.residentialCreds && this.residentialStarts.length < RESIDENTIAL_SESSIONS_PER_HOUR_MAX) {
+      const session = randomInt(1_000_000, 1_000_000_000);
+      const proxy = { server: RESIDENTIAL_SERVER, username: `${this.residentialCreds.username}-us-${session}`, password: this.residentialCreds.password };
+      const lane = this.add('residential', proxy, null);
+      this.residentialStarts.push(Date.now());
+      residential.push(lane);
+      lane.refreshInBackground();
+    }
+  }
+
+  private async readBandwidth(): Promise<void> {
+    const readings: { plan: 'isp' | 'residential'; usedBytes: number; limitBytes: number }[] = [];
+    for (const [name, plan] of [['isp', this.ispPlan], ['residential', this.residentialPlan]] as const) {
+      // bandwidth_limit is in GB; counted as 10^9 bytes, the smaller reading, so a warning comes early rather than late
+      if (plan) readings.push({ plan: name, usedBytes: await bandwidthUsedBytes(plan.id), limitBytes: plan.bandwidth_limit * 1e9 });
+    }
+    this.bandwidth = readings;
+    this.bandwidthAt = Date.now();
+  }
+
+  private add(kind: LaneKind, proxy: ProxySettings | undefined, ip: string | null): RedfinLane {
+    const lane = new RedfinLane(this.nextId++, proxy, kind, ip);
+    this.lanes.push(lane);
+    if (this.started) console.log(JSON.stringify({ msg: 'lane_added', lane: lane.id, kind, ip }));
+    return lane;
+  }
+
+  private retire(lane: RedfinLane, why: string): void {
+    lane.retired = true;
+    this.lanes = this.lanes.filter((l) => l !== lane);
+    console.log(JSON.stringify({ msg: 'lane_retired', lane: lane.id, kind: lane.kind, ip: lane.ip, why }));
+  }
+
+  private noteApiFailure(err: unknown): void {
+    this.apiFailure = { since: this.apiFailure?.since ?? Date.now(), error: errorDetail(err) };
+    console.error(`[Redfin] Webshare API: ${this.apiFailure.error}`);
+  }
+
+  // What's wrong, for /health/redfin: "down" means searches can't work, "degraded" means they work but something needs
+  // a person (no replacements left, the backup in use, bandwidth running out)
+  problems(): { down: string[]; degraded: string[] } {
+    const down: string[] = [];
+    const degraded: string[] = [];
+    if (!this.starting()) {
+      const withToken = this.lanes.filter((l) => l.hasToken()).length;
+      if (withToken === 0) down.push('no lane has a Redfin token');
+      const fixed = this.lanes.filter((l) => l.kind !== 'residential');
+      const fixedWithToken = fixed.filter((l) => l.hasToken()).length;
+      if (withToken > 0 && fixed.length >= MIN_ISP_LANES_WITH_TOKEN && fixedWithToken < MIN_ISP_LANES_WITH_TOKEN) {
+        degraded.push(`only ${fixedWithToken} of ${fixed.length} ISP lanes have a Redfin token`);
+      }
+    }
+    const residential = this.lanes.filter((l) => l.kind === 'residential').length;
+    if (residential > 0) degraded.push(`${residential} residential backup lane(s) in use`);
+    if (this.massFailure) degraded.push('half or more of the ISP IPs are flagged at once, so no replacements are being spent on them');
+    const flagged = this.lanes.filter((l) => l.kind === 'isp' && l.flagged()).length;
+    if (flagged > 0 && REPLACE_MODE === 'on' && this.ispPlan && this.ispPlan.proxy_replacements_available <= 0) {
+      degraded.push(`${flagged} flagged IP(s) and no replacements left on the plan`);
+    }
+    if (this.apiFailure && Date.now() - this.apiFailure.since >= API_FAILING_WARN_MS) {
+      degraded.push(`Webshare's API has been failing for ${Math.round((Date.now() - this.apiFailure.since) / 60000)} min, so flagged IPs aren't replaced: ${this.apiFailure.error}`);
+    }
+    for (const b of this.bandwidth) {
+      if (b.usedBytes >= BANDWIDTH_WARN_SHARE * b.limitBytes) {
+        degraded.push(`the ${b.plan} plan has used ${Math.round((b.usedBytes / b.limitBytes) * 100)}% of its ${Math.round(b.limitBytes / 1e9)} GB this billing period`);
+      }
+    }
+    return { down, degraded };
+  }
+
+  summary() {
+    const isp = this.lanes.filter((l) => l.kind === 'isp');
+    return {
+      source: this.source,
+      autoReplace: REPLACE_MODE,
+      lanes: {
+        total: this.lanes.length,
+        withToken: this.lanes.filter((l) => l.hasToken()).length,
+        isp: isp.length,
+        ispWithToken: isp.filter((l) => l.hasToken()).length,
+        flagged: isp.filter((l) => l.flagged()).length,
+        residential: this.lanes.filter((l) => l.kind === 'residential').length,
+      },
+      massFailure: this.massFailure,
+      replacements: {
+        available: this.ispPlan?.proxy_replacements_available ?? null,
+        replacing: maskIp(this.replacing?.ip ?? null),
+        recent: this.replacements.slice(-5).map((r) => ({ ...r, ip: maskIp(r.ip), secAgo: Math.round((Date.now() - r.at) / 1000) })),
+      },
+      bandwidth: this.bandwidth.map((b) => ({
+        plan: b.plan,
+        usedMB: Math.round(b.usedBytes / 1e6),
+        limitMB: Math.round(b.limitBytes / 1e6),
+        share: Math.round((b.usedBytes / b.limitBytes) * 1000) / 1000,
+      })),
+      bandwidthSecAgo: this.bandwidthAt === null ? null : Math.round((Date.now() - this.bandwidthAt) / 1000),
+      webshareApi: this.apiFailure ? { failingSinceSec: Math.round((Date.now() - this.apiFailure.since) / 1000), error: this.apiFailure.error } : 'ok',
+    };
+  }
+}
+
+const lanePool = new LanePool();
 
 // The lane for the next Redfin request: one with a token if any has, the least busy and then the longest unused, so
 // traffic spreads over every IP. A lane cooling down after failed refreshes is skipped while another can serve.
 // exclude is the lane a retry is leaving.
 function pickRedfinLane(exclude?: RedfinLane): RedfinLane {
-  const others = redfinLanes.filter((l) => l !== exclude);
-  const pool = others.length > 0 ? others : redfinLanes;
+  const lanes = lanePool.active();
+  if (lanes.length === 0) throw new TargetBlockedError(503, 'No Redfin lanes');
+  const others = lanes.filter((l) => l !== exclude);
+  const pool = others.length > 0 ? others : lanes;
   const usable = pool.filter((l) => !l.coolingDown());
   const candidates = usable.length > 0 ? usable : pool;
   const withToken = candidates.filter((l) => l.hasToken());
   // While some lanes have no token, warm the longest-unused one in the background, one at a time, so every IP comes
   // into use
-  if (withToken.length > 0 && !redfinLanes.some((l) => l.isRefreshing())) {
+  if (withToken.length > 0 && !lanes.some((l) => l.isRefreshing())) {
     const cold = candidates.filter((l) => !l.hasToken() && !l.isRefreshing()).sort((a, b) => a.lastPickedAt - b.lastPickedAt)[0];
     cold?.refreshInBackground();
   }
+  // Residential lanes are the backup: used only while no ISP lane has a token
+  const fixedWithToken = withToken.filter((l) => l.kind !== 'residential');
+  const tokenChoices = fixedWithToken.length > 0 ? fixedWithToken : withToken;
   // With no token anywhere, a request joins a refresh already running rather than starting another
   const refreshing = candidates.filter((l) => l.isRefreshing());
-  const choices = withToken.length > 0 ? withToken : refreshing.length > 0 ? refreshing : candidates;
+  const choices = tokenChoices.length > 0 ? tokenChoices : refreshing.length > 0 ? refreshing : candidates;
   const lane = choices.sort((a, b) => a.inFlight - b.inFlight || a.lastPickedAt - b.lastPickedAt)[0];
   lane.lastPickedAt = Date.now();
   return lane;
@@ -1869,10 +2326,22 @@ async function fetchRedfinDirect(
   }
 }
 
+// probe: the health probe's search, which goes on the lane with the freshest token and never starts a refresh of its
+// own, so checking every few minutes doesn't cost a token refresh (about 4 MB) each time
+interface FetchOptions {
+  probe?: boolean;
+}
+
+function pickProbeLane(): RedfinLane | undefined {
+  const withToken = lanePool.active().filter((l) => l.hasToken());
+  const fixed = withToken.filter((l) => l.kind !== 'residential');
+  return (fixed.length > 0 ? fixed : withToken).sort((a, b) => (a.tokenAgeMs() ?? Infinity) - (b.tokenAgeMs() ?? Infinity))[0];
+}
+
 // Redfin directly, never Bright Data: it refuses every /stingray/ URL (see brightDataRefusal). A block moves the retry to
 // another lane at once, while the blocked lane gets a new token through its own IP in the background.
-async function fetchRedfinLayers(url: string, trace: RequestTrace): Promise<FetchResult> {
-  let lane = pickRedfinLane();
+async function fetchRedfinLayers(url: string, trace: RequestTrace, opts: FetchOptions = {}): Promise<FetchResult> {
+  let lane = (opts.probe ? pickProbeLane() : undefined) ?? pickRedfinLane();
   let lastBlock: { status: number; finalUrl: string } | null = null;
   let lastRefusal: ProxyRefusedError | null = null;
   // Both attempts share one wait budget
@@ -1882,7 +2351,7 @@ async function fetchRedfinLayers(url: string, trace: RequestTrace): Promise<Fetc
     if (attempt === 2) lane = pickRedfinLane(lane);
     if (!lane.hasToken()) {
       await waitForCookieRefresh(lane, trace, attempt, waitUntil - Date.now());
-    } else if (lane.needsRefreshSoon()) {
+    } else if (lane.needsRefreshSoon() && !opts.probe) {
       // An old token is used as it is, since one past 20 minutes still got through 8 of 10 times in production
       // (2026-10-23/24); the refresh runs alongside, and a block still moves the retry to another lane
       lane.refreshInBackground();
@@ -1933,20 +2402,20 @@ function toFetchError(err: any, url: string): unknown {
   return err;
 }
 
-async function executeFetchRequest(url: string, trace: RequestTrace): Promise<FetchResult> {
+async function executeFetchRequest(url: string, trace: RequestTrace, opts: FetchOptions = {}): Promise<FetchResult> {
   const parsed = new URL(url);
   if (parsed.pathname.startsWith('/zipcode/')) {
     return await renderZipcodePage(url, trace);
   }
 
   try {
-    return await fetchRedfinLayers(url, trace);
+    return await fetchRedfinLayers(url, trace, opts);
   } catch (err) {
     throw toFetchError(err, url);
   }
 }
 
-async function fetchRedfinWithQueue(url: string, trace: RequestTrace): Promise<FetchResult> {
+async function fetchRedfinWithQueue(url: string, trace: RequestTrace, opts: FetchOptions = {}): Promise<FetchResult> {
   const circuit = checkCircuit('redfin_fetch');
   if (circuit === 'open') {
     console.log(`[Circuit Breaker] Skipping fetch for ${url} (Circuit is OPEN).`);
@@ -1969,7 +2438,7 @@ async function fetchRedfinWithQueue(url: string, trace: RequestTrace): Promise<F
     try {
       await paceRedfinRequest('fetch');
       trace.record('redfin_queue', 0, 'ok', queueStart);
-      return await executeFetchRequest(url, trace);
+      return await executeFetchRequest(url, trace, opts);
     } finally {
       redfinSemaphores.fetch.release();
     }
@@ -2070,18 +2539,100 @@ app.get('/health', (_req: Request, res: Response) => {
   // Redfin requests aren't sent without a token, so they never reach the stats deriveStatus reads: with no lane holding
   // one, actives were down for a week while this said "ok" (2026-11-04 to 11-11)
   const status = deriveStatus();
-  const anyToken = redfinLanes.some((lane) => lane.hasToken());
+  const anyToken = lanePool.active().some((lane) => lane.hasToken());
 
   res.json({
     status: status === 'ok' && !anyToken ? 'degraded' : status,
     uptime: process.uptime(),
     stats: formattedStats,
-    redfinLanes: redfinLanes.map((lane) => lane.status()),
+    redfin: { ...redfinVerdict(), pool: lanePool.summary() },
+    redfinLanes: lanePool.active().map((lane) => lane.status()),
     browsers: { ...browserCounts, processes: processStats() },
     layers: getLayerStats(),
   });
 });
 
-app.listen(Number(PORT), '0.0.0.0', () => {
-  console.log(`Stealth Scraper Server running on port ${PORT}`);
+// Every few minutes a real search goes through the whole /fetch path (queue, lane, proxy, Redfin), so a failure anywhere
+// shows on /health/redfin. In November requests sat in a stuck queue for a week, and nothing that only counted tokens or
+// finished requests showed it.
+// An autocomplete is about 10 KB, on a lane whose token is already fresh
+const PROBE_INTERVAL_MS = envNumber('REDFIN_PROBE_INTERVAL_MS', 2 * 60 * 1000);
+const PROBE_URL = 'https://www.redfin.com/stingray/do/location-autocomplete?location=76104&v=2';
+const PROBE_FAILURES_DOWN = 2; // in a row: down within about 4 minutes
+const probeState = {
+  running: false,
+  at: null as number | null,
+  ok: null as boolean | null,
+  ms: null as number | null,
+  error: null as string | null,
+  consecutiveFailures: 0,
+};
+
+async function runProbe(): Promise<void> {
+  if (probeState.running) return;
+  probeState.running = true;
+  const trace = new RequestTrace('/probe', PROBE_URL, 'redfin');
+  const startedAt = Date.now();
+  let status = 200;
+  try {
+    const result = await fetchRedfinWithQueue(PROBE_URL, trace, { probe: true });
+    if ((result.data as any)?.payload === undefined) throw new InvalidResponseError('Redfin answered the probe search without a payload');
+    probeState.ok = true;
+    probeState.error = null;
+    probeState.consecutiveFailures = 0;
+  } catch (err) {
+    status = 503;
+    probeState.ok = false;
+    probeState.error = errorDetail(err);
+    probeState.consecutiveFailures++;
+    trace.reason = 'probe_failed';
+    trace.error = probeState.error;
+  } finally {
+    probeState.at = Date.now();
+    probeState.ms = Date.now() - startedAt;
+    probeState.running = false;
+    trace.log(status);
+  }
+}
+
+function redfinVerdict() {
+  const { down, degraded } = lanePool.problems();
+  if (probeState.consecutiveFailures >= PROBE_FAILURES_DOWN) {
+    down.unshift(`the probe search failed ${probeState.consecutiveFailures} times in a row (last: ${probeState.error})`);
+  }
+  return {
+    status: down.length > 0 ? 'down' : degraded.length > 0 ? 'degraded' : 'ok',
+    reasons: [...down, ...degraded],
+    probe: {
+      ok: probeState.ok,
+      secAgo: probeState.at === null ? null : Math.round((Date.now() - probeState.at) / 1000),
+      ms: probeState.ms,
+      error: probeState.error,
+      consecutiveFailures: probeState.consecutiveFailures,
+    },
+  };
+}
+
+// What the uptime monitor checks, and emails about when it isn't 200: 200 when Redfin searches work and nothing needs a
+// person, 503 with the reasons otherwise. ?test=down always answers 503, to check that the email arrives.
+app.get('/health/redfin', (req: Request, res: Response) => {
+  if (req.query.test === 'down') {
+    return res.status(503).json({ status: 'down', reasons: ['a test: /health/redfin?test=down always answers 503'] });
+  }
+  const verdict = redfinVerdict();
+  res.status(verdict.status === 'ok' ? 200 : 503).json(verdict);
 });
+
+// The lanes come first (from Webshare's API, at most LANE_STARTUP_API_MS), so no request finds the pool empty
+void lanePool
+  .start()
+  .catch((err) => console.error('[Redfin] Lane pool failed to start:', err))
+  .finally(() => {
+    app.listen(Number(PORT), '0.0.0.0', () => {
+      console.log(`Stealth Scraper Server running on port ${PORT}`);
+    });
+    setTimeout(() => {
+      void runProbe();
+      setInterval(() => void runProbe(), PROBE_INTERVAL_MS).unref();
+    }, Math.min(PROBE_INTERVAL_MS, 60 * 1000)).unref();
+  });
