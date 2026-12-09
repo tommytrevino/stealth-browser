@@ -4,7 +4,7 @@ import { readdirSync, readFileSync } from 'fs';
 import { Camoufox } from 'camoufox-js';
 import { request, type APIRequestContext, type Browser, type BrowserContext } from 'playwright-core';
 import { photosFromHtml, photosFromRenderedPage, type PhotoScope } from './listing-photos.js';
-import { PhotoHealth } from './photo-health.js';
+import { FIXED_PROBE_URLS, PhotoHealth } from './photo-health.js';
 import {
   bandwidthUsedBytes,
   getPlans,
@@ -150,6 +150,24 @@ class ProxyRefusedError extends Error {
     super(message);
     this.name = 'ProxyRefusedError';
   }
+}
+
+// A /scrape nobody is waiting for any more: the app hung up (its own deadline, counted from when its request started,
+// passed), or the 90s budget ran out. The work stops at the next layer, so it stops using Bright Data and a browser slot.
+// It says nothing about the site, so it isn't retried or counted against it.
+class RequestAbandonedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'RequestAbandonedError';
+  }
+}
+
+function abandonReason(signal: AbortSignal): RequestAbandonedError {
+  return signal.reason instanceof RequestAbandonedError ? signal.reason : new RequestAbandonedError('The request was abandoned');
+}
+
+function stopIfAbandoned(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw abandonReason(signal);
 }
 
 function isProxyRefusal(status: number, body: string): boolean {
@@ -587,16 +605,20 @@ class BrowserDeadlineError extends Error {
   }
 }
 
+// signal: the request was abandoned, which ends the browser like the deadline does
 async function withBrowser<T>(
   options: Record<string, any>,
   deadlineMs: number,
   label: string,
-  work: (browser: Browser) => Promise<T>
+  work: (browser: Browser) => Promise<T>,
+  signal?: AbortSignal
 ): Promise<T> {
+  stopIfAbandoned(signal);
   const id = randomUUID();
   let browser: Browser | undefined;
   let expired = false;
   let timer: NodeJS.Timeout | undefined;
+  let onAbandon: (() => void) | undefined;
   browserCounts.open++;
   const run = (async () => {
     const launched: Browser = await Camoufox({ ...options, env: { ...process.env, [BROWSER_ID_ENV]: id } });
@@ -613,11 +635,19 @@ async function withBrowser<T>(
       expired = true;
       reject(new BrowserDeadlineError(label, deadlineMs));
     }, deadlineMs);
+    if (signal) {
+      onAbandon = () => {
+        expired = true;
+        reject(abandonReason(signal));
+      };
+      signal.addEventListener('abort', onAbandon, { once: true });
+    }
   });
   try {
     return await Promise.race([run, deadline]);
   } finally {
     clearTimeout(timer);
+    if (signal && onAbandon) signal.removeEventListener('abort', onAbandon);
     // After a deadline the work is still pending; it fails once its browser is gone
     run.catch(() => {});
     await disposeBrowser(id, browser, label);
@@ -820,13 +850,20 @@ function extractRedfinMetadata(html: string): {
   };
 }
 
-async function scrapeWithBrightData(url: string, attempt: number, trace: RequestTrace): Promise<ScrapeResult> {
+// Realtor through Bright Data took 13.8-19.9s whenever it succeeded (2026-12-08/09), and 17 of 21 were cut off at the
+// old 20s; arv-ai gives a realtor /scrape what's left of its route's deadline (105s for report photos), and an
+// abandoned one is stopped (signal), so the longer limit costs the app nothing
+const BRIGHTDATA_TIMEOUT_MS: Record<string, number> = { realtor: 30000 };
+const BRIGHTDATA_TIMEOUT_DEFAULT_MS = 25000;
+
+async function scrapeWithBrightData(url: string, attempt: number, trace: RequestTrace, signal?: AbortSignal): Promise<ScrapeResult> {
   if (!BRIGHTDATA_API_KEY) {
     throw new Error('BRIGHTDATA_API_KEY is not defined');
   }
+  stopIfAbandoned(signal);
 
   const target = getUrlTarget(url);
-  const timeoutMs = target === 'realtor' ? 20000 : 25000;
+  const timeoutMs = BRIGHTDATA_TIMEOUT_MS[target] ?? BRIGHTDATA_TIMEOUT_DEFAULT_MS;
   const startedAt = Date.now();
 
   try {
@@ -843,7 +880,7 @@ async function scrapeWithBrightData(url: string, attempt: number, trace: Request
         format: 'raw',
         country: 'us'
       }),
-      signal: AbortSignal.timeout(timeoutMs)
+      signal: signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs)
     });
 
     if (!response.ok) {
@@ -891,15 +928,18 @@ async function scrapeWithFastGet(
   attempt: number,
   options: Record<string, any>,
   trace: RequestTrace,
-  lane?: RedfinLane
+  lane?: RedfinLane,
+  signal?: AbortSignal
 ): Promise<ScrapeResult | null> {
   const target = getUrlTarget(url);
+  stopIfAbandoned(signal);
 
   if (lane) {
     // Without a token Redfin answers a listing page with a challenge or a CAPTCHA (2026-10-27), so wait for the lane's
     // refresh; when it can't get one, the page goes to the next layer without being sent
     if (!lane.hasToken()) await waitForCookieRefresh(lane, trace, attempt);
     else if (lane.needsRefreshSoon()) lane.refreshInBackground();
+    stopIfAbandoned(signal);
     if (!lane.hasToken()) return null;
   }
 
@@ -986,12 +1026,14 @@ async function scrapeWithFastGet(
 async function tryBrightData(
   url: string,
   attempt: number,
-  trace: RequestTrace
+  trace: RequestTrace,
+  signal?: AbortSignal
 ): Promise<{ result: ScrapeResult | null; block: TargetBlockedError | null }> {
   try {
     console.log(`[Scraper] Attempt ${attempt}: Trying Layer 2 (Bright Data Web Unlocker) for ${url}`);
-    return { result: await scrapeWithBrightData(url, attempt, trace), block: null };
+    return { result: await scrapeWithBrightData(url, attempt, trace, signal), block: null };
   } catch (error) {
+    if (signal?.aborted) throw abandonReason(signal);
     console.warn(`[Scraper] Bright Data Web Unlocker failed for ${url}: ${(error as Error).message}.`);
     return { result: null, block: error instanceof TargetBlockedError ? error : null };
   }
@@ -1003,23 +1045,24 @@ async function scrapePhotosAttempt(
   attempt: number,
   options: Record<string, any>,
   trace: RequestTrace,
-  lane?: RedfinLane
+  lane?: RedfinLane,
+  signal?: AbortSignal
 ): Promise<ScrapeResult> {
   const target = getUrlTarget(url);
   let brightDataBlock: TargetBlockedError | null = null;
 
   // Fast GET then Bright Data by default; BRIGHTDATA_FIRST swaps the two for the sites it names
   if (usesBrightData(target) && BRIGHTDATA_FIRST.has(target)) {
-    const brightData = await tryBrightData(url, attempt, trace);
+    const brightData = await tryBrightData(url, attempt, trace, signal);
     if (brightData.result) return brightData.result;
     brightDataBlock = brightData.block;
-    const fast = await scrapeWithFastGet(url, attempt, options, trace, lane);
+    const fast = await scrapeWithFastGet(url, attempt, options, trace, lane, signal);
     if (fast) return fast;
   } else {
-    const fast = await scrapeWithFastGet(url, attempt, options, trace, lane);
+    const fast = await scrapeWithFastGet(url, attempt, options, trace, lane, signal);
     if (fast) return fast;
     if (usesBrightData(target)) {
-      const brightData = await tryBrightData(url, attempt, trace);
+      const brightData = await tryBrightData(url, attempt, trace, signal);
       if (brightData.result) return brightData.result;
       brightDataBlock = brightData.block;
     }
@@ -1029,6 +1072,7 @@ async function scrapePhotosAttempt(
   if (brightDataBlock) throw brightDataBlock;
 
   // Layer 3: Launch browser & try browser-context request
+  stopIfAbandoned(signal);
   console.log(`[Scraper] Attempt ${attempt}: Entering browser queue for URL: ${url}`);
   const queueStart = Date.now();
   await browserSemaphore.acquire();
@@ -1038,6 +1082,8 @@ async function scrapePhotosAttempt(
   const launchStart = Date.now();
   let launched = false;
   try {
+    // Abandoned while it waited in the queue: the slot goes straight to the next request
+    stopIfAbandoned(signal);
     return await withBrowser(options, BROWSER_LAYER_DEADLINE_MS, `Browser layer for ${url}`, async (browser) => {
       launched = true;
       trace.record('browser_launch', attempt, 'ok', launchStart, { lane: lane?.id });
@@ -1097,9 +1143,10 @@ async function scrapePhotosAttempt(
         trace.recordError('browser_render', attempt, err, renderStart);
         throw err;
       }
-    });
+    }, signal);
   } catch (err) {
-    if (!launched) trace.recordError('browser_launch', attempt, err, launchStart, { lane: lane?.id });
+    if (err instanceof RequestAbandonedError) trace.recordError('abandoned', attempt, err, launchStart, { lane: lane?.id });
+    else if (!launched) trace.recordError('browser_launch', attempt, err, launchStart, { lane: lane?.id });
     else if (err instanceof BrowserDeadlineError) trace.recordError('browser_deadline', attempt, err, launchStart, { lane: lane?.id });
     throw err;
   } finally {
@@ -1193,7 +1240,7 @@ function isBlockOrTimeoutError(error: any): boolean {
   );
 }
 
-async function executeScrapeWithRetries(url: string, target: string, trace: RequestTrace): Promise<ScrapeResult> {
+async function executeScrapeWithRetries(url: string, target: string, trace: RequestTrace, signal?: AbortSignal): Promise<ScrapeResult> {
   const circuit = checkCircuit(target);
 
   if (circuit === 'open') {
@@ -1210,6 +1257,7 @@ async function executeScrapeWithRetries(url: string, target: string, trace: Requ
   const renderStartTime = Date.now();
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    stopIfAbandoned(signal);
     if (Date.now() - renderStartTime > 20000) {
       throw new TargetBlockedError(429, 'Request timed out rendering target (20s ceiling exceeded)');
     }
@@ -1218,11 +1266,13 @@ async function executeScrapeWithRetries(url: string, target: string, trace: Requ
     lane = target === 'redfin' ? pickRedfinLane(lane) : undefined;
     const options = lane ? launchOptionsWithProxy(lane.proxy) : getLaunchOptionsForAttempt(attempt);
     try {
-      const result = await scrapePhotosAttempt(url, attempt, options, trace, lane);
+      const result = await scrapePhotosAttempt(url, attempt, options, trace, lane, signal);
       recordScrapeResult(url, true, false);
       updateCircuitOnSuccess(target);
       return result;
     } catch (error) {
+      // Nobody is waiting: not the site's failure, so no retry, stats or circuit
+      if (signal?.aborted) throw abandonReason(signal);
       if (isBlockOrTimeoutError(error)) {
         console.warn(`[Scraper] Attempt ${attempt}/${maxAttempts} blocked or timed out for ${target}: ${(error as Error).message}`);
         const isRealBlock = isTargetBlockResponse(error);
@@ -1251,18 +1301,19 @@ async function executeScrapeWithRetries(url: string, target: string, trace: Requ
   throw lastError || new TargetBlockedError(429, 'Target page returned block page or no content after retries');
 }
 
-async function scrapePhotos(url: string, trace: RequestTrace): Promise<ScrapeResult> {
+async function scrapePhotos(url: string, trace: RequestTrace, signal?: AbortSignal): Promise<ScrapeResult> {
   const target = getUrlTarget(url);
   const startTime = Date.now();
 
-  if (target === 'redfin') {
-    await redfinSemaphores.scrape.acquire();
-    await paceRedfinRequest('scrape');
-    trace.record('redfin_queue', 0, 'ok', startTime);
-  }
-
+  if (target === 'redfin') await redfinSemaphores.scrape.acquire();
   try {
-    return await executeScrapeWithRetries(url, target, trace);
+    if (target === 'redfin') {
+      // Abandoned while it waited in the queue: the slot goes straight to the next request
+      stopIfAbandoned(signal);
+      await paceRedfinRequest('scrape');
+      trace.record('redfin_queue', 0, 'ok', startTime);
+    }
+    return await executeScrapeWithRetries(url, target, trace, signal);
   } finally {
     if (target === 'redfin') {
       redfinSemaphores.scrape.release();
@@ -1270,20 +1321,27 @@ async function scrapePhotos(url: string, trace: RequestTrace): Promise<ScrapeRes
   }
 }
 
-async function scrapePhotosWithTimeout(url: string, trace: RequestTrace): Promise<ScrapeResult> {
+// clientSignal: the app hung up. Either that or the 90s budget stops the work (see RequestAbandonedError).
+async function scrapePhotosWithTimeout(url: string, trace: RequestTrace, clientSignal?: AbortSignal): Promise<ScrapeResult> {
   const QUEUE_WAIT_TIMEOUT_MS = 90000; // 90s budget for queue wait + pacing
   let timerId: NodeJS.Timeout;
+  const work = new AbortController();
+  const onClientClosed = () => work.abort(new RequestAbandonedError('The client closed the request'));
+  if (clientSignal?.aborted) onClientClosed();
+  else clientSignal?.addEventListener('abort', onClientClosed, { once: true });
 
   const timeoutPromise = new Promise<never>((_, reject) => {
     timerId = setTimeout(() => {
+      work.abort(new RequestAbandonedError('The 90s budget ran out'));
       reject(new TargetBlockedError(429, 'Request timed out waiting in queue (90s budget exceeded)'));
     }, QUEUE_WAIT_TIMEOUT_MS);
   });
 
   try {
-    return await Promise.race([scrapePhotos(url, trace), timeoutPromise]);
+    return await Promise.race([scrapePhotos(url, trace, work.signal), timeoutPromise]);
   } finally {
     clearTimeout(timerId!);
+    clientSignal?.removeEventListener('abort', onClientClosed);
   }
 }
 
@@ -1294,7 +1352,14 @@ function toStatusMessage(message: string): string {
 }
 
 // Whether photos work, from /scrape's own traffic (and a probe while a site is idle), for /health/redfin
-const photoHealth = new PhotoHealth(Date.now, envNumber('PHOTO_PROBE_IDLE_MS', 60 * 60 * 1000));
+const photoHealth = new PhotoHealth(Date.now, {
+  idleMs: envNumber('PHOTO_PROBE_IDLE_MS', 60 * 60 * 1000),
+  fixedUrls: {
+    redfin: process.env.PHOTO_PROBE_URL_REDFIN || FIXED_PROBE_URLS.redfin,
+    zillow: process.env.PHOTO_PROBE_URL_ZILLOW || FIXED_PROBE_URLS.zillow,
+    realtor: process.env.PHOTO_PROBE_URL_REALTOR || FIXED_PROBE_URLS.realtor,
+  },
+});
 
 // Scrape API endpoint
 app.post('/scrape', async (req: Request, res: Response) => {
@@ -1317,14 +1382,26 @@ app.post('/scrape', async (req: Request, res: Response) => {
 
   const trace = new RequestTrace('/scrape', url, getUrlTarget(url));
   const photoSite = PhotoHealth.siteOf(getUrlTarget(url));
+  // 'close' also comes after a response is sent; before one, it means the app hung up
+  const clientClosed = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) clientClosed.abort();
+  });
   try {
-    const result = await scrapePhotosWithTimeout(url, trace);
+    const result = await scrapePhotosWithTimeout(url, trace, clientClosed.signal);
     trace.photos = result.photos.length;
     if (photoSite) photoHealth.record(photoSite, url, true, result.photos.length);
     res.json(result);
   } catch (error) {
-    console.error(`[Scraper] Scrape failed for ${url}:`, error);
     trace.error = errorDetail(error);
+    if (error instanceof RequestAbandonedError && clientClosed.signal.aborted) {
+      // Nobody to answer; 499 (client closed request) is for the log, and the site isn't judged on it
+      console.warn(`[Scraper] Stopped ${url}: the client closed the request after ${Date.now() - trace.startedAt}ms`);
+      trace.reason = 'client_closed';
+      res.statusCode = 499;
+      return;
+    }
+    console.error(`[Scraper] Scrape failed for ${url}:`, error);
     if (photoSite) photoHealth.record(photoSite, url, false, 0, trace.error);
 
     if (error instanceof CircuitOpenError) {
@@ -2623,8 +2700,9 @@ function redfinVerdict() {
 
 // The photo probe: only for a site with no /scrape traffic for an hour (see photo-health.ts), one at a time, through the
 // same path as a real request. A Zillow or Realtor probe is one Bright Data request (billed when it succeeds), so with
-// no traffic at all it's at most 24 a day per site plus a confirming one after a failure: about 1,440 a month for the
-// two, $2.16 at Bright Data's pay-as-you-go $1.50 per 1,000. A Redfin probe goes through a lane and costs nothing extra.
+// no traffic at all it's at most 24 a day per site plus a confirming one after a failure (and one each after a deploy):
+// about 1,440 a month for the two, $2.16 at Bright Data's pay-as-you-go $1.50 per 1,000. A Redfin probe goes through a
+// lane and costs nothing extra.
 const PHOTO_PROBE_TICK_MS = 60 * 1000;
 let photoProbeRunning = false;
 
@@ -2638,12 +2716,12 @@ async function runPhotoProbe(): Promise<void> {
   try {
     const result = await scrapePhotosWithTimeout(due.url, trace);
     trace.photos = result.photos.length;
-    photoHealth.recordProbe(due.site, true, result.photos.length, null);
+    photoHealth.recordProbe(due.site, due.url, true, result.photos.length, null);
   } catch (err) {
     status = err instanceof TargetBlockedError || err instanceof CircuitOpenError ? err.status : 500;
     trace.reason = 'probe_failed';
     trace.error = errorDetail(err);
-    photoHealth.recordProbe(due.site, false, 0, trace.error);
+    photoHealth.recordProbe(due.site, due.url, false, 0, trace.error);
   } finally {
     photoProbeRunning = false;
     trace.log(status);
