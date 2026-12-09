@@ -4,6 +4,7 @@ import { readdirSync, readFileSync } from 'fs';
 import { Camoufox } from 'camoufox-js';
 import { request, type APIRequestContext, type Browser, type BrowserContext } from 'playwright-core';
 import { photosFromHtml, photosFromRenderedPage, type PhotoScope } from './listing-photos.js';
+import { PhotoHealth } from './photo-health.js';
 import {
   bandwidthUsedBytes,
   getPlans,
@@ -1292,6 +1293,9 @@ function toStatusMessage(message: string): string {
   return message.split('\n')[0].replace(/[^\x20-\x7e]/g, '').trim();
 }
 
+// Whether photos work, from /scrape's own traffic (and a probe while a site is idle), for /health/redfin
+const photoHealth = new PhotoHealth(Date.now, envNumber('PHOTO_PROBE_IDLE_MS', 60 * 60 * 1000));
+
 // Scrape API endpoint
 app.post('/scrape', async (req: Request, res: Response) => {
   // Simple Authorization header check
@@ -1312,13 +1316,16 @@ app.post('/scrape', async (req: Request, res: Response) => {
   }
 
   const trace = new RequestTrace('/scrape', url, getUrlTarget(url));
+  const photoSite = PhotoHealth.siteOf(getUrlTarget(url));
   try {
     const result = await scrapePhotosWithTimeout(url, trace);
     trace.photos = result.photos.length;
+    if (photoSite) photoHealth.record(photoSite, url, true, result.photos.length);
     res.json(result);
   } catch (error) {
     console.error(`[Scraper] Scrape failed for ${url}:`, error);
     trace.error = errorDetail(error);
+    if (photoSite) photoHealth.record(photoSite, url, false, 0, trace.error);
 
     if (error instanceof CircuitOpenError) {
       trace.reason = 'circuit_open';
@@ -2546,6 +2553,7 @@ app.get('/health', (_req: Request, res: Response) => {
     uptime: process.uptime(),
     stats: formattedStats,
     redfin: { ...redfinVerdict(), pool: lanePool.summary() },
+    photos: photoHealth.verdict(),
     redfinLanes: lanePool.active().map((lane) => lane.status()),
     browsers: { ...browserCounts, processes: processStats() },
     layers: getLayerStats(),
@@ -2613,13 +2621,56 @@ function redfinVerdict() {
   };
 }
 
-// What the uptime monitor checks, and emails about when it isn't 200: 200 when Redfin searches work and nothing needs a
-// person, 503 with the reasons otherwise. ?test=down always answers 503, to check that the email arrives.
+// The photo probe: only for a site with no /scrape traffic for an hour (see photo-health.ts), one at a time, through the
+// same path as a real request. A Zillow or Realtor probe is one Bright Data request (billed when it succeeds), so with
+// no traffic at all it's at most 24 a day per site plus a confirming one after a failure: about 1,440 a month for the
+// two, $2.16 at Bright Data's pay-as-you-go $1.50 per 1,000. A Redfin probe goes through a lane and costs nothing extra.
+const PHOTO_PROBE_TICK_MS = 60 * 1000;
+let photoProbeRunning = false;
+
+async function runPhotoProbe(): Promise<void> {
+  if (photoProbeRunning) return;
+  const due = photoHealth.dueProbe();
+  if (!due) return;
+  photoProbeRunning = true;
+  const trace = new RequestTrace('/probe', due.url, due.site);
+  let status = 200;
+  try {
+    const result = await scrapePhotosWithTimeout(due.url, trace);
+    trace.photos = result.photos.length;
+    photoHealth.recordProbe(due.site, true, result.photos.length, null);
+  } catch (err) {
+    status = err instanceof TargetBlockedError || err instanceof CircuitOpenError ? err.status : 500;
+    trace.reason = 'probe_failed';
+    trace.error = errorDetail(err);
+    photoHealth.recordProbe(due.site, false, 0, trace.error);
+  } finally {
+    photoProbeRunning = false;
+    trace.log(status);
+  }
+}
+
+// Actives (the Redfin searches) and photos together: down if either is
+function resolverVerdict() {
+  const actives = redfinVerdict();
+  const photos = photoHealth.verdict();
+  const status = actives.status === 'down' || photos.status === 'down' ? 'down' : actives.status;
+  return {
+    status,
+    reasons: [...actives.reasons.map((r) => `actives: ${r}`), ...photos.reasons.map((r) => `photos: ${r}`)],
+    actives,
+    photos,
+  };
+}
+
+// What the uptime monitor checks, and emails about when it isn't 200: 200 when Redfin searches and listing photos work
+// and nothing needs a person, 503 with the reasons otherwise. ?test=down always answers 503, to check that the email
+// arrives.
 app.get('/health/redfin', (req: Request, res: Response) => {
   if (req.query.test === 'down') {
     return res.status(503).json({ status: 'down', reasons: ['a test: /health/redfin?test=down always answers 503'] });
   }
-  const verdict = redfinVerdict();
+  const verdict = resolverVerdict();
   res.status(verdict.status === 'ok' ? 200 : 503).json(verdict);
 });
 
@@ -2635,4 +2686,5 @@ void lanePool
       void runProbe();
       setInterval(() => void runProbe(), PROBE_INTERVAL_MS).unref();
     }, Math.min(PROBE_INTERVAL_MS, 60 * 1000)).unref();
+    setInterval(() => void runPhotoProbe(), PHOTO_PROBE_TICK_MS).unref();
   });
