@@ -99,6 +99,8 @@ interface CanaryState {
   turn: number;
   // Checks that failed to load or loaded without photos, within PHOTO_WINDOW_MS
   failChecks: { key: string; at: number }[];
+  // Listings whose own record now says they have no photos: not a canary any more, until the canary is reset
+  skippedKeys: string[];
 }
 
 interface SiteState {
@@ -297,9 +299,9 @@ export class PhotoHealth {
     s.probe.turn++;
   }
 
-  // A canary passes only when it loads with photos. A canary is a listing that had photos, so one that loads without
-  // them fails, settled or not: the record reading "no photos" is exactly what a broken extraction looks like. A
-  // listing that really lost its photos is one failed check; the next check goes to another listing.
+  // A canary passes only when it loads with photos, and fails when it doesn't load or loads without the photos its own
+  // record still lists (a photo host or format change reads as "settled, no photos" on every Zillow page). Map a scrape
+  // onto this with recordCanaryResult (src/photo-record.ts).
   recordCanary(site: PhotoSite, url: string, ok: boolean, photos: number, error: string | null): void {
     const s = this.state(site);
     const key = listingKey(url);
@@ -318,6 +320,20 @@ export class PhotoHealth {
     s.canary.ok = false;
     s.canary.error = error ?? (ok ? 'the canary listing loaded with no photos' : 'the canary listing failed to load');
     s.canary.failChecks.push({ key, at: s.canary.at });
+  }
+
+  // The canary loaded and its own record says it has no photos now: the listing lost them, which says nothing about the
+  // site. Neither a pass nor a failure; it stops being a canary and the next candidate is checked straight away.
+  skipCanary(site: PhotoSite, url: string, reason: string): void {
+    const s = this.state(site);
+    const key = listingKey(url);
+    s.canary.at = this.now();
+    s.canary.url = url;
+    s.canary.turn++;
+    s.canary.ok = null;
+    s.canary.error = reason;
+    if (!s.canary.skippedKeys.includes(key)) s.canary.skippedKeys.push(key);
+    s.goodUrls = s.goodUrls.filter((u) => listingKey(u) !== key);
   }
 
   siteVerdict(site: PhotoSite): SiteVerdict {
@@ -388,10 +404,15 @@ export class PhotoHealth {
     }
     const canaryNeeded = a.suspect || s.held !== null;
     const canaryFailed = canaryNeeded && this.canaryChecksDown(s);
+    const noCanary = canaryNeeded && this.canaryUrls(s).length === 0 ? noCanaryText(site, s) : null;
     if (a.suspect) {
       const what = suspicionText(fail, empty);
       if (canaryFailed) {
         live.push(`${what}, and ${s.canary.failChecks.length} canary checks failed too (last: ${s.canary.error})`);
+      } else if (noCanary) {
+        notes.push(`${what}, but ${noCanary}`);
+      } else if (s.canary.ok === null && s.canary.at !== null) {
+        notes.push(`${what}; ${s.canary.error}, so another canary listing is next`);
       } else if (s.canary.ok === true) {
         notes.push(`${what}, but the canary listing still loads with photos`);
       } else if (s.canary.ok === false) {
@@ -409,7 +430,11 @@ export class PhotoHealth {
     const reasons = [...live];
     if (live.length === 0 && s.held !== null) {
       const mins = Math.round((now - s.held.since) / 60000);
-      const check = canaryFailed ? `, and canaries still fail (last: ${s.canary.error})` : '';
+      const check = canaryFailed
+        ? `, and canaries still fail (last: ${s.canary.error})`
+        : noCanary
+          ? `, and ${noCanary}`
+          : '';
       reasons.push(`down for ${mins} min, until a listing loads with photos (it went down when ${s.held.reason})${check}`);
     }
     reasons.push(...notes);
@@ -470,6 +495,7 @@ export class PhotoHealth {
     const a = this.assess(s, now);
     if (!a.suspect && s.held === null) return false;
     if (s.canary.at === null) return true;
+    if (s.canary.ok === null) return true; // the last canary was skipped: check the next candidate now
     if (s.canary.ok === true) return now - s.canary.at >= this.canaryRecheckMs;
     // Down, with nothing suspect left in the window (traffic aged out, or idle): recheck at the probe's pace, not the
     // backoff's, so a long outage costs a scrape every 10 minutes per site
@@ -483,6 +509,7 @@ export class PhotoHealth {
     s.canary.ok = null;
     s.canary.error = null;
     s.canary.failChecks = [];
+    s.canary.skippedKeys = [];
   }
 
   private knownPhotoUrls(s: SiteState): string[] {
@@ -493,9 +520,11 @@ export class PhotoHealth {
     return urls;
   }
 
-  // Listings known to have photos, those not yet failed in this window first
+  // Listings known to have photos, less those whose record now says they have none; those not yet failed in this window
+  // first
   private canaryUrls(s: SiteState): string[] {
-    const urls = this.knownPhotoUrls(s);
+    const skipped = new Set(s.canary.skippedKeys);
+    const urls = this.knownPhotoUrls(s).filter((u) => !skipped.has(listingKey(u)));
     const failed = new Set(s.canary.failChecks.map((c) => c.key));
     const unused = urls.filter((u) => !failed.has(listingKey(u)));
     return unused.length > 0 ? unused : urls;
@@ -508,7 +537,9 @@ export class PhotoHealth {
     if (checks.length < CANARY_FAILURES_DOWN) return false;
     const failedKeys = new Set(checks.map((c) => c.key));
     if (failedKeys.size >= CANARY_FAILURES_DOWN) return true;
-    if (this.knownPhotoUrls(s).length >= 2) return false;
+    const skipped = new Set(s.canary.skippedKeys);
+    const candidates = new Set([...this.knownPhotoUrls(s).map(listingKey), ...failedKeys].filter((k) => !skipped.has(k)));
+    if (candidates.size >= 2) return false;
     return checks[checks.length - 1].at - checks[0].at >= this.canaryBackoffMs;
   }
 
@@ -525,7 +556,7 @@ export class PhotoHealth {
         goodUrls: [],
         fixedUrls: [],
         probe: { at: null, url: null, ok: null, error: null, failures: 0, turn: 0 },
-        canary: { at: null, url: null, ok: null, error: null, turn: 0, failChecks: [] },
+        canary: { at: null, url: null, ok: null, error: null, turn: 0, failChecks: [], skippedKeys: [] },
         held: null,
       };
       this.sites.set(site, s);
@@ -561,6 +592,12 @@ function emptyStreak(recent: Outcome[]): StreakStats {
     (o) => o.kind === 'photos',
     (o) => o.kind === 'failure'
   );
+}
+
+function noCanaryText(site: PhotoSite, s: SiteState): string {
+  if (s.canary.skippedKeys.length === 0) return 'no listing known to have photos is left to check with';
+  const env = `PHOTO_PROBE_URL_${site.toUpperCase()}`;
+  return `no canary listing is left: every candidate's record now says it has no photos (set ${env} to listings with photos)`;
 }
 
 function suspicionText(fail: StreakStats, empty: StreakStats): string {

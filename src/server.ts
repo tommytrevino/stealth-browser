@@ -6,7 +6,13 @@ import { Camoufox } from 'camoufox-js';
 import { request, type APIRequestContext, type Browser, type BrowserContext } from 'playwright-core';
 import { photosFromHtml, photosFromRenderedPage, type PhotoScope } from './listing-photos.js';
 import { FIXED_PROBE_URLS, PhotoHealth, parseProbeUrls, type PhotoSite } from './photo-health.js';
-import { recordScrapeFailure, recordScrapeSuccess, redfinPageStatus } from './photo-record.js';
+import {
+  primaryPageStatus,
+  recordCanaryResult,
+  recordScrapeFailure,
+  recordScrapeSuccess,
+  redfinPageStatus,
+} from './photo-record.js';
 import { captureException, emitHealthChange, emitLog, Sentry, sentryEnabled } from './instrument.js';
 import {
   bandwidthUsedBytes,
@@ -756,6 +762,8 @@ export interface ScrapeResult {
   photoScope: PhotoScope;
   // True when an empty photo list is the listing's own answer (its record was read and holds none)
   settled: boolean;
+  // How many photos the listing's own record says it has, Street View aside; null when the page has no such count
+  listedPhotos: number | null;
   daysOnMarket: number | null;
   listPrice: number | null;
   saleHistory: SaleHistoryEntry[];
@@ -936,6 +944,7 @@ async function scrapeWithBrightData(url: string, attempt: number, trace: Request
       photos: page.photos,
       photoScope: page.photoScope,
       settled: page.settled,
+      listedPhotos: page.listed,
       ...metadata
     };
   } catch (err) {
@@ -1015,6 +1024,7 @@ async function scrapeWithFastGet(
               photos: page.photos,
               photoScope: page.photoScope,
               settled: page.settled,
+              listedPhotos: page.listed,
               ...metadata
             };
           }
@@ -1144,6 +1154,7 @@ async function scrapePhotosAttempt(
               photos: page.photos,
               photoScope: page.photoScope,
               settled: page.settled,
+              listedPhotos: page.listed,
               ...metadata
             };
           }
@@ -1244,6 +1255,7 @@ async function renderListingPage(
     photos: found.photos,
     photoScope: found.photoScope,
     settled: found.settled,
+    listedPhotos: found.listed,
     ...metadata
   };
 }
@@ -2775,7 +2787,7 @@ async function runPhotoCanary(): Promise<boolean> {
   try {
     const result = await scrapePhotosWithTimeout(due.url, trace);
     trace.photos = result.photos.length;
-    photoHealth.recordCanary(due.site, due.url, true, result.photos.length, result.photos.length === 0 ? 'the canary listing loaded with no photos' : null);
+    recordCanaryResult(photoHealth, due.site, due.url, result);
   } catch (err) {
     status = err instanceof TargetBlockedError || err instanceof CircuitOpenError ? err.status : 500;
     trace.reason = 'canary_failed';
@@ -2821,8 +2833,8 @@ app.get('/health/photos/redfin', (_req: Request, res: Response) => siteHealth('r
 app.get('/health/photos/zillow', (_req: Request, res: Response) => siteHealth('zillow', res));
 app.get('/health/photos/realtor', (_req: Request, res: Response) => siteHealth('realtor', res));
 
-// Redfin only: search/actives plus Redfin listing photos. Zillow and Realtor no longer affect this page. The existing
-// Sentry uptime monitor can stay here; add /health/photos and /health/photos/zillow for the rest.
+// Redfin only: search/actives plus Redfin listing photos. Zillow and Realtor no longer affect this page. The uptime
+// monitor watches /health/primary, which adds Zillow photos to this.
 function redfinResolverVerdict() {
   const actives = redfinVerdict();
   const photos = photoHealth.siteVerdict('redfin');
@@ -2845,6 +2857,29 @@ app.get('/health/redfin', (req: Request, res: Response) => {
   }
   const verdict = redfinResolverVerdict();
   res.status(verdict.status === 'ok' ? 200 : 503).json(verdict);
+});
+
+// What the one uptime monitor checks, and emails about when it isn't 200: the Redfin page above plus Zillow listing
+// photos, with `failing` naming which one broke. ?test=down always answers 503, to check that the email arrives.
+app.get('/health/primary', (req: Request, res: Response) => {
+  if (req.query.test === 'down') {
+    return res.status(503).json({ status: 'down', failing: [], reasons: ['a test: /health/primary?test=down always answers 503'] });
+  }
+  const redfin = redfinResolverVerdict();
+  const zillow = photoHealth.siteVerdict('zillow');
+  const status = primaryPageStatus(redfin.status, zillow.status);
+  const failing = [
+    ...(redfin.status === 'ok' ? [] : [redfin.status === 'down' ? 'redfin' : 'redfin (degraded)']),
+    ...(zillow.status === 'down' ? ['zillow photos'] : []),
+  ];
+  res.status(status === 'ok' ? 200 : 503).json({
+    status,
+    failing,
+    meaning: 'Redfin searches and Redfin listing photos (as /health/redfin), plus Zillow listing photos. Realtor never fails it.',
+    reasons: [...redfin.reasons.map((r) => `redfin ${r}`), ...zillow.reasons.map((r) => `zillow photos: ${r}`)],
+    redfin,
+    zillowPhotos: zillow,
+  });
 });
 
 // The lanes come first (from Webshare's API, at most LANE_STARTUP_API_MS), so no request finds the pool empty

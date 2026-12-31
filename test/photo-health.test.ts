@@ -20,7 +20,13 @@ import {
   PhotoHealth,
   parseProbeUrls,
 } from '../src/photo-health.js';
-import { recordScrapeFailure, recordScrapeSuccess, redfinPageStatus } from '../src/photo-record.js';
+import {
+  primaryPageStatus,
+  recordCanaryResult,
+  recordScrapeFailure,
+  recordScrapeSuccess,
+  redfinPageStatus,
+} from '../src/photo-record.js';
 
 const MIN = 60 * 1000;
 const URL_A = 'https://www.zillow.com/homedetails/a/1_zpid/';
@@ -31,6 +37,11 @@ const R_PROPERTY = 'https://www.redfin.com/TX/Dallas/2-Retry-St-75201/home/2';
 const R_FIXED_1 = 'https://www.redfin.com/TX/Dallas/3-Fixed-St-75201/home/3';
 const R_FIXED_2 = 'https://www.redfin.com/TX/Dallas/4-Fixed-St-75201/home/4';
 const NO_FIXED = { fixedUrls: {} };
+// A canary that loaded with the listing's record read: it lost its photos, or its record still lists photos that
+// none of which were extracted (a photo host or format change)
+const LOST_PHOTOS = { photos: [], settled: true, listedPhotos: 0 };
+const UNREADABLE = (listed: number) => ({ photos: [], settled: true, listedPhotos: listed });
+const WITH_PHOTOS = { photos: ['https://photos.zillowstatic.com/fp/x.jpg'], settled: true, listedPhotos: 1 };
 
 function clock() {
   let t = Date.parse('2026-12-09T12:00:00Z');
@@ -251,7 +262,7 @@ describe('from real traffic', () => {
     assert.equal(h.siteVerdict('zillow').status, 'down');
   });
 
-  test('two known-good canaries that load with no photos mark the site down', () => {
+  test('two canaries that load without the photos their record lists mark the site down (a host change)', () => {
     const c = clock();
     const h = new PhotoHealth(c.now, NO_FIXED);
     h.record('zillow', URL_A, true, 17);
@@ -261,16 +272,62 @@ describe('from real traffic', () => {
     }
     const first = h.dueCanary();
     assert.ok(first);
-    h.recordCanary('zillow', first.url, true, 0, null);
-    assert.equal(h.siteVerdict('zillow').status, 'ok', 'one listing may really have lost its photos');
+    recordCanaryResult(h, 'zillow', first.url, UNREADABLE(17));
+    assert.equal(h.siteVerdict('zillow').status, 'ok', 'one failed check');
     c.advance(CANARY_BACKOFF_MS);
     const second = h.dueCanary();
     assert.ok(second);
     assert.notEqual(second.url, first.url);
-    h.recordCanary('zillow', second.url, true, 0, null);
+    recordCanaryResult(h, 'zillow', second.url, UNREADABLE(12));
     const down = h.siteVerdict('zillow');
     assert.equal(down.status, 'down');
-    assert.match(down.reason ?? '', /2 canary checks failed too \(last: the canary listing loaded with no photos\)/);
+    assert.match(down.reason ?? '', /2 canary checks failed too \(last: the canary listing's record lists 12 photos, but none were extracted\)/);
+  });
+
+  test('two canary listings that genuinely lost their photos do not mark the site down', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, NO_FIXED);
+    h.record('zillow', URL_A, true, 17);
+    h.record('zillow', URL_B, true, 12);
+    for (let i = 0; i < EMPTY_DOWN; i++) {
+      recordScrapeSuccess(h, 'zillow', `https://www.zillow.com/homedetails/gone-${i}/${700 + i}_zpid/`, { photos: [], settled: true });
+    }
+    const first = h.dueCanary();
+    assert.ok(first);
+    recordCanaryResult(h, 'zillow', first.url, LOST_PHOTOS);
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
+    const second = h.dueCanary();
+    assert.ok(second, 'the next candidate is checked straight away, without backoff');
+    assert.notEqual(second.url, first.url);
+    recordCanaryResult(h, 'zillow', second.url, LOST_PHOTOS);
+    const v = h.siteVerdict('zillow');
+    assert.equal(v.status, 'ok');
+    assert.equal(h.dueCanary(), null, 'no candidate is left');
+    assert.match(v.reason ?? '', /no canary listing is left: every candidate's record now says it has no photos \(set PHOTO_PROBE_URL_ZILLOW/);
+    // A listing loading with photos again makes it a candidate once more
+    h.record('zillow', URL_A, true, 17);
+    for (let i = 0; i < EMPTY_DOWN; i++) h.recordEmpty('zillow', `https://www.zillow.com/homedetails/again-${i}/${800 + i}_zpid/`);
+    assert.deepEqual(h.dueCanary(), { site: 'zillow', url: URL_A });
+  });
+
+  test('a held-down site is not stuck down when its canaries are settled no-photo listings', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, NO_FIXED);
+    h.record('zillow', URL_A, true, 17);
+    h.record('zillow', URL_B, true, 12);
+    for (const url of failUrls(FAILURES_DOWN, 'held')) h.record('zillow', url, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').status, 'down');
+    c.advance(PHOTO_WINDOW_MS + MIN);
+    assert.equal(h.siteVerdict('zillow').status, 'down', 'held after its failures age out');
+    const first = h.dueCanary();
+    assert.ok(first);
+    recordCanaryResult(h, 'zillow', first.url, LOST_PHOTOS);
+    assert.equal(h.siteVerdict('zillow').status, 'down', 'a listing with no photos proves nothing either way');
+    const second = h.dueCanary();
+    assert.ok(second, 'it moves on to the next candidate straight away');
+    assert.notEqual(second.url, first.url);
+    recordCanaryResult(h, 'zillow', second.url, WITH_PHOTOS);
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
   });
 
   test('every page reading "no photos of its own" (photos moved to a new CDN host) is caught by canaries', () => {
@@ -288,7 +345,7 @@ describe('from real traffic', () => {
       const due = h.dueCanary();
       if (due) {
         checks++;
-        h.recordCanary('zillow', due.url, true, 0, 'the canary listing loaded with no photos');
+        recordCanaryResult(h, 'zillow', due.url, UNREADABLE(25));
       }
       c.advance(MIN);
     }
@@ -454,6 +511,38 @@ describe('server wiring', () => {
     for (const url of failUrls(EMPTY_DOWN, 'wire')) recordScrapeFailure(h, 'zillow', url, 'no content', true);
     assert.equal(h.siteVerdict('zillow').canary.needed, true);
     assert.equal(h.siteVerdict('zillow').status, 'ok');
+  });
+
+  test('recordCanaryResult: photos pass, a record with no photos is skipped, a record with photos but none read fails', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: [URL_A, URL_B, URL_C] } });
+    for (const url of failUrls(EMPTY_DOWN, 'map')) h.recordEmpty('zillow', url);
+    recordCanaryResult(h, 'zillow', URL_A, LOST_PHOTOS);
+    assert.equal(h.siteVerdict('zillow').canary.ok, null);
+    assert.match(h.siteVerdict('zillow').reason ?? '', /record says it has no photos now, so another canary listing is next/);
+    recordCanaryResult(h, 'zillow', URL_B, UNREADABLE(25));
+    assert.equal(h.siteVerdict('zillow').canary.ok, false);
+    assert.equal(h.siteVerdict('zillow').canary.error, "the canary listing's record lists 25 photos, but none were extracted");
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
+    recordCanaryResult(h, 'zillow', URL_C, { photos: [], settled: false, listedPhotos: null });
+    assert.equal(h.siteVerdict('zillow').canary.error, 'the canary listing loaded with no photos');
+    assert.equal(h.siteVerdict('zillow').status, 'down', 'two listings failed');
+    recordCanaryResult(h, 'zillow', URL_C, WITH_PHOTOS);
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
+  });
+
+  test('/health/primary fails when Redfin or Zillow photos are down, never for Realtor', () => {
+    assert.equal(primaryPageStatus('ok', 'ok'), 'ok');
+    assert.equal(primaryPageStatus('ok', 'down'), 'down');
+    assert.equal(primaryPageStatus('down', 'ok'), 'down');
+    assert.equal(primaryPageStatus('degraded', 'ok'), 'degraded');
+    assert.equal(primaryPageStatus('degraded', 'down'), 'down');
+    const c = clock();
+    const h = new PhotoHealth(c.now, NO_FIXED);
+    for (const url of failUrls(FAILURES_DOWN, 'rdc')) h.record('realtor', url, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('realtor').status, 'down');
+    const redfinPage = redfinPageStatus('ok', h.siteVerdict('redfin').status);
+    assert.equal(primaryPageStatus(redfinPage, h.siteVerdict('zillow').status), 'ok');
   });
 
   test('/health/redfin ignores Zillow: Redfin stays ok when only Zillow photos are down', () => {

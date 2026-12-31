@@ -89,6 +89,18 @@ describe("Zillow: the listing's own photos, from its record", () => {
     assert.deepEqual(page.photos, []);
     assert.equal(page.settled, true);
     assert.equal(page.photoScope, 'listing');
+    assert.equal(page.listed, 0, 'its record lists Street View, which is not a photo of its own');
+  });
+
+  test('a photo host change: no photos and settled, but the record still lists its photos', () => {
+    const html = fixture('zillow-for-rent.html');
+    const before = photosFromHtml(html, SILVER_CREEK);
+    assert.equal(before.photos.length, 3);
+    assert.equal(before.listed, 3);
+    const moved = photosFromHtml(html.replaceAll('photos.zillowstatic.com/fp/', 'photos.zillowstatic.com/v2/'), SILVER_CREEK);
+    assert.deepEqual(moved.photos, []);
+    assert.equal(moved.settled, true, 'settled, so a page alone reads like a listing with none');
+    assert.equal(moved.listed, 3, 'but the record still lists 3 photos: a canary on it fails');
   });
 
   test('a URL whose zpid the page holds no record of: nothing, and not settled', () => {
@@ -198,6 +210,7 @@ describe("Realtor: only the listing's photo key", () => {
     const page = photosFromHtml(html, DEER_CREEK);
     assert.deepEqual(page.photos, []);
     assert.equal(page.settled, true);
+    assert.equal(page.listed, 0);
   });
 
   test('a record with an empty photo list and no photo_count is not settled: its gallery may come later', () => {
@@ -210,6 +223,7 @@ describe("Realtor: only the listing's photo key", () => {
     const page = photosFromHtml(html, DEER_CREEK);
     assert.deepEqual(page.photos, []);
     assert.equal(page.settled, false, 'so the next layer still runs');
+    assert.equal(page.listed, null);
     assert.equal(photosFromRenderedPage(DEER_CREEK, html, [], []).settled, false);
   });
 });
