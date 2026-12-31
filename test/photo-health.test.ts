@@ -10,11 +10,13 @@ import {
   EMPTY_RAW_DOWN,
   FAILURES_DOWN,
   FAILURES_RAW_DOWN,
+  CANARY_BACKOFF_MS,
   FIXED_PROBE_URLS,
   PHOTO_WINDOW_MS,
   PROBE_CONFIRM_MS,
   PROBE_IDLE_MS,
   PhotoHealth,
+  parseProbeUrls,
 } from '../src/photo-health.js';
 import { recordScrapeFailure, recordScrapeSuccess, redfinPageStatus } from '../src/photo-record.js';
 
@@ -153,13 +155,15 @@ describe('from real traffic', () => {
     assert.equal(h.siteVerdict('zillow').status, 'ok', 'one failed canary listing is not enough');
     h.recordCanary('zillow', first.url, false, 0, 'blocked');
     assert.equal(h.siteVerdict('zillow').status, 'ok', 'repeat checks of the same canary URL count once');
+    assert.equal(h.dueCanary(), null, 'canary retries back off after a failure');
+    c.advance(CANARY_BACKOFF_MS);
     const next = h.dueCanary();
     assert.ok(next);
     assert.notEqual(next.url, first.url);
     h.recordCanary('zillow', next.url, false, 0, 'blocked');
     const down = h.siteVerdict('zillow');
     assert.equal(down.status, 'down');
-    assert.match(down.reason ?? '', /canary listings also failed/);
+    assert.match(down.reason ?? '', /canary checks also failed/);
   });
 
   test('cold start: one fixed canary returning settled no-photos twice does not mark Zillow down', () => {
@@ -174,7 +178,9 @@ describe('from real traffic', () => {
     const v = h.siteVerdict('zillow');
     assert.equal(v.status, 'ok');
     assert.equal(v.canary.needed, true);
-    assert.equal(h.dueCanary(), null, 'the settled no-photo listing was rotated out');
+    assert.equal(h.dueCanary(), null, 'canary retries back off after a settled no-photo result');
+    c.advance(CANARY_BACKOFF_MS);
+    assert.deepEqual(h.dueCanary(), { site: 'zillow', url: URL_A }, 'the default URL is retried after backoff');
   });
 
   test('two known-good canaries that later lost their photos do not mark the site down', () => {
@@ -189,12 +195,13 @@ describe('from real traffic', () => {
     assert.ok(first);
     h.recordCanary('zillow', first.url, true, 0, null);
     assert.equal(h.siteVerdict('zillow').status, 'ok');
+    c.advance(CANARY_BACKOFF_MS);
     const second = h.dueCanary();
     assert.ok(second);
     assert.notEqual(second.url, first.url);
     h.recordCanary('zillow', second.url, true, 0, null);
     assert.equal(h.siteVerdict('zillow').status, 'ok');
-    assert.equal(h.dueCanary(), null);
+    assert.equal(h.dueCanary(), null, 'no default URLs remain to retry in this fixture');
   });
 
   test('retries of the same empty listing do not start a canary', () => {
@@ -275,6 +282,7 @@ describe('from real traffic', () => {
     const first = h.dueCanary();
     assert.ok(first);
     h.recordCanary('zillow', first.url, false, 0, 'blocked');
+    c.advance(CANARY_BACKOFF_MS);
     const second = h.dueCanary();
     assert.ok(second);
     h.recordCanary('zillow', second.url, false, 0, 'blocked');
@@ -361,7 +369,7 @@ describe('the probe', () => {
     for (let i = 0; i < 3; i++) {
       const due = h.dueProbe();
       assert.ok(due);
-      assert.equal(due.url, FIXED_PROBE_URLS[due.site]);
+      assert.equal(due.url, FIXED_PROBE_URLS[due.site][0]);
       seen.push(due.site);
       h.recordProbe(due.site, due.url, true, 20, null);
     }
@@ -430,6 +438,103 @@ describe('the probe', () => {
     assert.equal(h.siteVerdict('zillow').status, 'down');
     h.record('zillow', URL_A, true, 10);
     assert.equal(h.siteVerdict('zillow').status, 'ok');
+  });
+
+  test('cold start: the single fixed URL failing twice 5+ minutes apart marks Zillow down', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_A } });
+    for (let i = 0; i < EMPTY_DOWN; i++) {
+      h.recordEmpty('zillow', `https://www.zillow.com/homedetails/solo-${i}/${600 + i}_zpid/`);
+    }
+    assert.deepEqual(h.dueCanary(), { site: 'zillow', url: URL_A });
+    h.recordCanary('zillow', URL_A, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
+    h.recordCanary('zillow', URL_A, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').status, 'ok', 'two failures closer than the backoff do not count');
+    c.advance(CANARY_BACKOFF_MS);
+    assert.deepEqual(h.dueCanary(), { site: 'zillow', url: URL_A });
+    h.recordCanary('zillow', URL_A, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').status, 'down');
+  });
+
+  test('cold start: 3 hours of canary failures mark Zillow down and respect the backoff', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_A } });
+    for (let i = 0; i < EMPTY_DOWN; i++) {
+      h.recordEmpty('zillow', `https://www.zillow.com/homedetails/hours-${i}/${700 + i}_zpid/`);
+    }
+    let checks = 0;
+    for (let minute = 0; minute < 180; minute++) {
+      const due = h.dueCanary();
+      if (due) {
+        checks++;
+        h.recordCanary('zillow', due.url, false, 0, 'unsettled empty');
+      }
+      c.advance(MIN);
+      h.recordEmpty('zillow', `https://www.zillow.com/homedetails/hours-keep-a/${800}_zpid/`);
+      h.recordEmpty('zillow', `https://www.zillow.com/homedetails/hours-keep-b/${801}_zpid/`);
+    }
+    assert.equal(h.siteVerdict('zillow').status, 'down');
+    assert.ok(checks <= 180 / 5 + 1, `retried ${checks} times, more often than the 5 minute backoff`);
+    assert.ok(checks >= 2);
+  });
+
+  test('all candidates returning settled no-photos, then a load failure, marks the site down', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: [URL_A, URL_B] } });
+    for (let i = 0; i < EMPTY_DOWN; i++) {
+      h.recordEmpty('zillow', `https://www.zillow.com/homedetails/retire-${i}/${900 + i}_zpid/`);
+    }
+    const first = h.dueCanary();
+    assert.ok(first);
+    h.recordCanary('zillow', first.url, true, 0, null);
+    c.advance(CANARY_BACKOFF_MS);
+    const second = h.dueCanary();
+    assert.ok(second);
+    h.recordCanary('zillow', second.url, true, 0, null);
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
+    c.advance(CANARY_BACKOFF_MS);
+    const retry = h.dueCanary();
+    assert.ok(retry, 'default URLs are retried after every candidate settled with no photos');
+    h.recordCanary('zillow', retry.url, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
+    c.advance(CANARY_BACKOFF_MS);
+    const again = h.dueCanary();
+    assert.ok(again);
+    h.recordCanary('zillow', again.url, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').status, 'down');
+  });
+
+  test('a settled canary clears a canary-based down state', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_A } });
+    for (let i = 0; i < EMPTY_DOWN; i++) {
+      h.recordEmpty('zillow', `https://www.zillow.com/homedetails/recover-${i}/${950 + i}_zpid/`);
+    }
+    h.recordCanary('zillow', URL_A, false, 0, 'blocked');
+    c.advance(CANARY_BACKOFF_MS);
+    h.recordCanary('zillow', URL_A, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').status, 'down');
+    c.advance(CANARY_BACKOFF_MS);
+    h.recordCanary('zillow', URL_A, true, 0, null);
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
+  });
+
+  test('a successful probe adds its URL to the known-good set', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_A } });
+    h.recordProbe('zillow', URL_B, true, 18, null);
+    for (let i = 0; i < EMPTY_DOWN; i++) {
+      h.recordEmpty('zillow', `https://www.zillow.com/homedetails/probe-good-${i}/${980 + i}_zpid/`);
+    }
+    assert.deepEqual(h.dueCanary(), { site: 'zillow', url: URL_B });
+  });
+
+  test('PHOTO_PROBE_URL overrides accept a comma-separated list', () => {
+    assert.deepEqual(parseProbeUrls(' https://a.example/1 , https://b.example/2 ', ['https://fallback.example/']), [
+      'https://a.example/1',
+      'https://b.example/2',
+    ]);
   });
 
   test('a passing probe waits an hour before the next', () => {

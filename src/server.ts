@@ -5,7 +5,7 @@ import { readdirSync, readFileSync } from 'fs';
 import { Camoufox } from 'camoufox-js';
 import { request, type APIRequestContext, type Browser, type BrowserContext } from 'playwright-core';
 import { photosFromHtml, photosFromRenderedPage, type PhotoScope } from './listing-photos.js';
-import { FIXED_PROBE_URLS, PhotoHealth, type PhotoSite } from './photo-health.js';
+import { FIXED_PROBE_URLS, PhotoHealth, parseProbeUrls, type PhotoSite } from './photo-health.js';
 import { recordScrapeFailure, recordScrapeSuccess, redfinPageStatus } from './photo-record.js';
 import { captureException, emitHealthChange, emitLog, Sentry, sentryEnabled } from './instrument.js';
 import {
@@ -1381,9 +1381,9 @@ function toStatusMessage(message: string): string {
 const photoHealth = new PhotoHealth(Date.now, {
   idleMs: envNumber('PHOTO_PROBE_IDLE_MS', 60 * 60 * 1000),
   fixedUrls: {
-    redfin: process.env.PHOTO_PROBE_URL_REDFIN || FIXED_PROBE_URLS.redfin,
-    zillow: process.env.PHOTO_PROBE_URL_ZILLOW || FIXED_PROBE_URLS.zillow,
-    realtor: process.env.PHOTO_PROBE_URL_REALTOR || FIXED_PROBE_URLS.realtor,
+    redfin: parseProbeUrls(process.env.PHOTO_PROBE_URL_REDFIN, FIXED_PROBE_URLS.redfin),
+    zillow: parseProbeUrls(process.env.PHOTO_PROBE_URL_ZILLOW, FIXED_PROBE_URLS.zillow),
+    realtor: parseProbeUrls(process.env.PHOTO_PROBE_URL_REALTOR, FIXED_PROBE_URLS.realtor),
   },
 });
 
