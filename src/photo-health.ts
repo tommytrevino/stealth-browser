@@ -26,8 +26,11 @@ export const FIXED_PROBE_URLS: Record<PhotoSite, string> = {
 };
 
 export const PHOTO_WINDOW_MS = 60 * 60 * 1000; // only requests this recent count
-export const FAILURES_DOWN = 4; // a site's last unique listing URLs failing, this many in a row: down
-export const EMPTY_DOWN = 8; // unique listing pages loading with no photos, this many in a row: suspect extraction
+export const FAILURES_DOWN = 4; // unique listing URLs failing in the current streak: down
+export const FAILURES_RAW_DOWN = 8; // raw failures in the current streak, with at least 2 listings: down
+export const EMPTY_DOWN = 8; // unique listing pages loading with no photos: suspect extraction
+export const EMPTY_RAW_DOWN = 8; // raw empty pages, with at least 2 listings: suspect extraction
+export const CANARY_FAILURES_DOWN = 2; // canary URLs failing in this empty streak before the site is down
 export const PROBE_IDLE_MS = 60 * 60 * 1000; // a site with no request for this long gets a probe
 export const PROBE_EVERY_MS = 60 * 60 * 1000; // at most this often while it passes
 export const PROBE_CONFIRM_MS = 10 * 60 * 1000; // and this soon after one fails, on another URL
@@ -62,6 +65,8 @@ interface CanaryState {
   ok: boolean | null;
   error: string | null;
   turn: number;
+  failures: number;
+  failedKeys: string[];
 }
 
 interface SiteState {
@@ -81,7 +86,9 @@ export interface SiteVerdict {
   reasons: string[];
   lastHour: { requests: number; ok: number; withPhotos: number; noPhotos: number; empty: number };
   failuresInARow: number;
+  failuresRawInARow: number;
   emptyInARow: number;
+  emptyRawInARow: number;
   lastRequestSecAgo: number | null;
   probe: {
     ok: boolean | null;
@@ -215,7 +222,7 @@ export class PhotoHealth {
     for (const site of PHOTO_SITES) {
       const s = this.state(site);
       if (!this.needsCanary(site, s, now)) continue;
-      const urls = this.knownPhotoUrls(s);
+      const urls = this.canaryUrls(s);
       if (urls.length === 0) continue;
       return { site, url: urls[s.canary.turn % urls.length] };
     }
@@ -244,7 +251,15 @@ export class PhotoHealth {
     s.canary.error = passed ? null : error ?? 'the canary listing loaded with no photos';
     s.canary.turn++;
     if (passed) {
+      s.canary.failures = 0;
+      s.canary.failedKeys = [];
       s.goodUrls = [...s.goodUrls.filter((u) => listingKey(u) !== listingKey(url)), url].slice(-GOOD_URLS_KEPT);
+    } else {
+      s.canary.failures++;
+      const key = listingKey(url);
+      if (!s.canary.failedKeys.includes(key)) s.canary.failedKeys.push(key);
+      // A canary listing that lost its own photos is not evidence the site is down: drop it and try another
+      s.goodUrls = s.goodUrls.filter((u) => listingKey(u) !== key);
     }
   }
 
@@ -307,38 +322,38 @@ export class PhotoHealth {
 
   private judgeSite(site: PhotoSite, s: SiteState, now: number): SiteVerdict {
     const recent = s.outcomes.filter((o) => now - o.at <= PHOTO_WINDOW_MS);
-    const failRun = uniqueStreak(recent, (o) => o.kind === 'failure', (o) => o.kind !== 'failure');
-    const emptyRun = uniqueStreak(
-      recent,
-      (o) => o.kind === 'empty',
-      (o) => o.kind === 'photos',
-      (o) => o.kind === 'failure' || o.kind === 'no_photos'
-    );
+    const fail = failureStreak(recent);
+    const empty = emptyStreak(recent);
+    this.syncCanaryToStreak(s, empty);
     const reasons: string[] = [];
-    if (failRun >= FAILURES_DOWN) {
+    const failuresDown = streakDown(fail, FAILURES_DOWN, FAILURES_RAW_DOWN);
+    if (failuresDown) {
       const last = [...recent].reverse().find((o) => o.kind === 'failure');
-      reasons.push(`the last ${failRun} unique listing URLs failed (last: ${last?.error ?? 'unknown'})`);
-    }
-    const canaryNeeded = emptyRun >= EMPTY_DOWN;
-    if (canaryNeeded && s.canary.ok === false) {
       reasons.push(
-        `the last ${emptyRun} unique listing pages loaded with no photos, and the canary listing also failed (last: ${s.canary.error})`
+        `photo requests failed (${fail.unique} listings, ${fail.raw} attempts; last: ${last?.error ?? 'unknown'})`
+      );
+    }
+    const canaryNeeded = streakDown(empty, EMPTY_DOWN, EMPTY_RAW_DOWN);
+    const canaryFailed = canaryNeeded && s.canary.ok === false && s.canary.failures >= CANARY_FAILURES_DOWN;
+    if (canaryFailed) {
+      reasons.push(
+        `listing pages loaded with no photos (${empty.unique} listings, ${empty.raw} attempts), and ${s.canary.failures} canary listings also failed (last: ${s.canary.error})`
       );
     } else if (canaryNeeded && s.canary.ok !== true) {
       reasons.push(
-        `the last ${emptyRun} unique listing pages loaded with no photos; waiting to confirm with a canary listing that has photos`
+        `listing pages loaded with no photos (${empty.unique} listings, ${empty.raw} attempts); waiting to confirm with a canary listing that has photos`
       );
     } else if (canaryNeeded && s.canary.ok === true) {
       reasons.push(
-        `the last ${emptyRun} unique listing pages loaded with no photos, but the canary listing still has photos`
+        `listing pages loaded with no photos (${empty.unique} listings, ${empty.raw} attempts), but the canary listing still has photos`
       );
     }
     if (recent.length === 0 && s.probe.failures >= PROBE_FAILURES_DOWN) {
       reasons.push(`no requests in the last hour, and ${s.probe.failures} probes in a row failed (last: ${s.probe.error})`);
     }
     const down =
-      failRun >= FAILURES_DOWN ||
-      (canaryNeeded && s.canary.ok === false) ||
+      failuresDown ||
+      canaryFailed ||
       (recent.length === 0 && s.probe.failures >= PROBE_FAILURES_DOWN);
     return {
       site,
@@ -353,8 +368,10 @@ export class PhotoHealth {
         noPhotos: recent.filter((o) => o.kind === 'no_photos').length,
         empty: recent.filter((o) => o.kind === 'empty').length,
       },
-      failuresInARow: failRun,
-      emptyInARow: emptyRun,
+      failuresInARow: fail.unique,
+      failuresRawInARow: fail.raw,
+      emptyInARow: empty.unique,
+      emptyRawInARow: empty.raw,
       lastRequestSecAgo: s.lastRequestAt === null ? null : Math.round((now - s.lastRequestAt) / 1000),
       probe: {
         ok: s.probe.ok,
@@ -375,22 +392,45 @@ export class PhotoHealth {
 
   private needsCanary(site: PhotoSite, s: SiteState, now: number): boolean {
     const recent = s.outcomes.filter((o) => now - o.at <= PHOTO_WINDOW_MS);
-    const emptyRun = uniqueStreak(
-      recent,
-      (o) => o.kind === 'empty',
-      (o) => o.kind === 'photos',
-      (o) => o.kind === 'failure' || o.kind === 'no_photos'
-    );
-    if (emptyRun < EMPTY_DOWN) return false;
+    const empty = emptyStreak(recent);
+    this.syncCanaryToStreak(s, empty);
+    if (!streakDown(empty, EMPTY_DOWN, EMPTY_RAW_DOWN)) return false;
     if (s.canary.at === null) return true;
+    if (s.canary.ok === false && s.canary.failures < CANARY_FAILURES_DOWN) return true;
     if (s.canary.ok === false) return now - s.canary.at >= PROBE_CONFIRM_MS;
     return now - s.canary.at >= this.canaryRecheckMs;
+  }
+
+  private syncCanaryToStreak(s: SiteState, empty: StreakStats): void {
+    if (!streakDown(empty, EMPTY_DOWN, EMPTY_RAW_DOWN)) {
+      s.canary.at = null;
+      s.canary.url = null;
+      s.canary.ok = null;
+      s.canary.error = null;
+      s.canary.failures = 0;
+      s.canary.failedKeys = [];
+      return;
+    }
+    if (s.canary.at !== null && empty.startedAt !== null && s.canary.at < empty.startedAt) {
+      s.canary.at = null;
+      s.canary.url = null;
+      s.canary.ok = null;
+      s.canary.error = null;
+      s.canary.failures = 0;
+      s.canary.failedKeys = [];
+    }
   }
 
   private knownPhotoUrls(s: SiteState): string[] {
     const urls = [...s.goodUrls].reverse();
     if (s.fixedUrl && !urls.some((u) => listingKey(u) === listingKey(s.fixedUrl!))) urls.push(s.fixedUrl);
     return urls;
+  }
+
+  private canaryUrls(s: SiteState): string[] {
+    const urls = this.knownPhotoUrls(s);
+    const unused = urls.filter((u) => !s.canary.failedKeys.includes(listingKey(u)));
+    return unused.length > 0 ? unused : urls;
   }
 
   private state(site: PhotoSite): SiteState {
@@ -402,7 +442,7 @@ export class PhotoHealth {
         goodUrls: [],
         fixedUrl: null,
         probe: { at: null, url: null, ok: null, error: null, failures: 0, turn: 0 },
-        canary: { at: null, url: null, ok: null, error: null, turn: 0 },
+        canary: { at: null, url: null, ok: null, error: null, turn: 0, failures: 0, failedKeys: [] },
       };
       this.sites.set(site, s);
     }
@@ -410,24 +450,51 @@ export class PhotoHealth {
   }
 }
 
-// Count unique listing URLs from the newest outcome backward. `counts` increments the streak, `breaks` ends it, and
-// `skips` are ignored (they neither lengthen nor reset the streak).
-function uniqueStreak(
+interface StreakStats {
+  unique: number;
+  raw: number;
+  startedAt: number | null;
+}
+
+function streakDown(streak: StreakStats, uniqueNeed: number, rawNeed: number): boolean {
+  return streak.unique >= uniqueNeed || (streak.raw >= rawNeed && streak.unique >= 2);
+}
+
+function failureStreak(recent: Outcome[]): StreakStats {
+  return streakStats(recent, (o) => o.kind === 'failure', (o) => o.kind !== 'failure');
+}
+
+function emptyStreak(recent: Outcome[]): StreakStats {
+  return streakStats(
+    recent,
+    (o) => o.kind === 'empty',
+    (o) => o.kind === 'photos',
+    (o) => o.kind === 'failure' || o.kind === 'no_photos'
+  );
+}
+
+// Walk the current streak backward. Unique URLs keep retries of one listing from inflating the count; raw attempts
+// still catch a sustained outage that only hits a few listings.
+function streakStats(
   recent: Outcome[],
   counts: (o: Outcome) => boolean,
   breaks: (o: Outcome) => boolean,
   skips: (o: Outcome) => boolean = () => false
-): number {
+): StreakStats {
   const seen = new Set<string>();
-  let run = 0;
+  let unique = 0;
+  let raw = 0;
+  let startedAt: number | null = null;
   for (let i = recent.length - 1; i >= 0; i--) {
     const outcome = recent[i];
     if (breaks(outcome)) break;
     if (skips(outcome)) continue;
     if (!counts(outcome)) break;
+    raw++;
+    startedAt = outcome.at;
     if (seen.has(outcome.key)) continue;
     seen.add(outcome.key);
-    run++;
+    unique++;
   }
-  return run;
+  return { unique, raw, startedAt };
 }

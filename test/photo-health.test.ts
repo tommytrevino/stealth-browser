@@ -7,17 +7,21 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   EMPTY_DOWN,
+  EMPTY_RAW_DOWN,
   FAILURES_DOWN,
+  FAILURES_RAW_DOWN,
   FIXED_PROBE_URLS,
   PHOTO_WINDOW_MS,
   PROBE_CONFIRM_MS,
   PROBE_IDLE_MS,
   PhotoHealth,
 } from '../src/photo-health.js';
+import { recordScrapeFailure, recordScrapeSuccess, redfinPageStatus } from '../src/photo-record.js';
 
 const MIN = 60 * 1000;
 const URL_A = 'https://www.zillow.com/homedetails/a/1_zpid/';
 const URL_B = 'https://www.zillow.com/homedetails/b/2_zpid/';
+const URL_C = 'https://www.zillow.com/homedetails/c/3_zpid/';
 const NO_FIXED = { fixedUrls: {} };
 
 function clock() {
@@ -40,17 +44,29 @@ describe('from real traffic', () => {
     h.record('zillow', urls[FAILURES_DOWN - 1], false, 0, 'Bright Data timed out');
     const down = h.siteVerdict('zillow');
     assert.equal(down.status, 'down');
-    assert.match(down.reason ?? '', /the last 4 unique listing URLs failed \(last: Bright Data timed out\)/);
+    assert.match(down.reason ?? '', /photo requests failed \(4 listings, 4 attempts; last: Bright Data timed out\)/);
     h.record('zillow', URL_A, true, 12);
     assert.equal(h.siteVerdict('zillow').status, 'ok');
   });
 
-  test('retries of the same listing URL count once in the failure streak', () => {
+  test('retries of the same listing URL do not mark the site down', () => {
     const c = clock();
     const h = new PhotoHealth(c.now, NO_FIXED);
     for (let i = 0; i < 10; i++) h.record('zillow', URL_A, false, 0, 'Bright Data timed out');
     assert.equal(h.siteVerdict('zillow').failuresInARow, 1);
+    assert.equal(h.siteVerdict('zillow').failuresRawInARow, 10);
     assert.equal(h.siteVerdict('zillow').status, 'ok');
+  });
+
+  test(`30 consecutive failures across 3 listings mark Zillow down (raw >= ${FAILURES_RAW_DOWN})`, () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, NO_FIXED);
+    const urls = [URL_A, URL_B, URL_C];
+    for (let i = 0; i < 30; i++) h.record('zillow', urls[i % 3], false, 0, 'Bright Data timed out');
+    const v = h.siteVerdict('zillow');
+    assert.equal(v.failuresInARow, 3);
+    assert.equal(v.failuresRawInARow, 30);
+    assert.equal(v.status, 'down');
   });
 
   test('redfin down fails that site, and overall health stays ok while zillow still works', () => {
@@ -82,6 +98,7 @@ describe('from real traffic', () => {
     const v = h.verdict();
     assert.equal(v.status, 'ok');
     assert.equal(h.siteVerdict('realtor').status, 'down');
+    assert.equal(h.siteVerdict('realtor').fallback, true);
     assert.ok(v.reasons.some((r) => /^realtor \(a fallback, so this doesn't fail overall photo health\)/.test(r)));
   });
 
@@ -117,7 +134,7 @@ describe('from real traffic', () => {
     assert.equal(v.lastHour.noPhotos, EMPTY_DOWN + 4);
   });
 
-  test(`empty extraction: not down after ${EMPTY_DOWN} unique pages until the canary also fails`, () => {
+  test(`empty extraction: not down after ${EMPTY_DOWN} unique pages until two canaries fail`, () => {
     const c = clock();
     const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_B } });
     h.record('zillow', URL_A, true, 17);
@@ -131,27 +148,46 @@ describe('from real traffic', () => {
     h.recordCanary('zillow', URL_A, true, 17, null);
     assert.equal(h.siteVerdict('zillow').status, 'ok', 'canary still has photos');
     h.recordCanary('zillow', URL_A, true, 0, null);
+    assert.equal(h.siteVerdict('zillow').status, 'ok', 'one canary listing losing photos is not an outage');
+    const next = h.dueCanary();
+    assert.ok(next);
+    assert.notEqual(next.url, URL_A);
+    h.recordCanary('zillow', next.url, true, 0, null);
     const down = h.siteVerdict('zillow');
     assert.equal(down.status, 'down');
-    assert.match(down.reason ?? '', /canary listing also failed/);
+    assert.match(down.reason ?? '', /canary listings also failed/);
   });
 
-  test('retries of the same empty listing count once', () => {
+  test('retries of the same empty listing do not start a canary', () => {
     const c = clock();
     const h = new PhotoHealth(c.now, NO_FIXED);
     h.record('zillow', URL_B, true, 10);
     for (let i = 0; i < 14; i++) h.recordEmpty('zillow', URL_A);
     assert.equal(h.siteVerdict('zillow').emptyInARow, 1);
+    assert.equal(h.siteVerdict('zillow').emptyRawInARow, 14);
     assert.equal(h.dueCanary(), null);
     assert.equal(h.siteVerdict('zillow').status, 'ok');
   });
 
-  test('Dec 31: empty Zillow streak with retries, canary still has photos, Zillow stays up', () => {
+  test(`20 empty pages across 5 listings start a canary (raw >= ${EMPTY_RAW_DOWN})`, () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_B } });
+    h.record('zillow', URL_A, true, 17);
+    const urls = failUrls(5, 'few');
+    for (let i = 0; i < 20; i++) h.recordEmpty('zillow', urls[i % 5]);
+    const v = h.siteVerdict('zillow');
+    assert.equal(v.emptyInARow, 5);
+    assert.equal(v.emptyRawInARow, 20);
+    assert.equal(v.canary.needed, true);
+    assert.equal(v.status, 'ok', 'canary has not failed');
+    assert.ok(h.dueCanary());
+  });
+
+  test('Dec 31 incident: settled no-photo Zillow pages across 6 listings with retries stay ok', () => {
     const c = clock();
     const h = new PhotoHealth(c.now, { fixedUrls: { zillow: FIXED_PROBE_URLS.zillow } });
     h.record('redfin', 'https://www.redfin.com/TX/San-Antonio/11139-Ranger-Cavern-78254/home/48606101', true, 25);
     h.record('zillow', URL_B, true, 22);
-    // 14 pages loaded with zero listing photos; several were retries of the same listings
     const listings = [
       'https://www.zillow.com/homedetails/one/11_zpid/',
       'https://www.zillow.com/homedetails/two/22_zpid/',
@@ -159,22 +195,59 @@ describe('from real traffic', () => {
       'https://www.zillow.com/homedetails/four/44_zpid/',
       'https://www.zillow.com/homedetails/five/55_zpid/',
       'https://www.zillow.com/homedetails/six/66_zpid/',
-      'https://www.zillow.com/homedetails/seven/77_zpid/',
-      'https://www.zillow.com/homedetails/eight/88_zpid/',
     ];
+    // Bright Data returned 200 and the listing record was read: these listings have no photos of their own
+    for (const url of listings) {
+      recordScrapeSuccess(h, 'zillow', url, { photos: [], settled: true });
+      recordScrapeSuccess(h, 'zillow', url, { photos: [], settled: true });
+    }
+    const v = h.siteVerdict('zillow');
+    assert.equal(v.status, 'ok');
+    assert.equal(v.emptyInARow, 0);
+    assert.equal(v.lastHour.noPhotos, 12);
+    assert.equal(h.dueCanary(), null);
+    assert.equal(h.siteVerdict('redfin').status, 'ok');
+    assert.equal(h.verdict().status, 'ok');
+  });
+
+  test('empty extraction streak with retries still needs a passing canary', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: FIXED_PROBE_URLS.zillow } });
+    h.record('zillow', URL_B, true, 22);
+    const listings = failUrls(8, 'extract');
     for (const url of listings) {
       h.recordEmpty('zillow', url, 'zero listing photos');
-      h.recordEmpty('zillow', url, 'zero listing photos'); // retry of the same listing
+      h.recordEmpty('zillow', url, 'zero listing photos');
     }
     assert.equal(h.siteVerdict('zillow').emptyInARow, 8);
     assert.equal(h.siteVerdict('zillow').status, 'ok', 'must not mark down before the canary');
     const canary = h.dueCanary();
     assert.ok(canary);
-    assert.equal(canary.site, 'zillow');
     h.recordCanary('zillow', canary.url, true, 22, null);
     assert.equal(h.siteVerdict('zillow').status, 'ok');
-    assert.equal(h.siteVerdict('redfin').status, 'ok');
-    assert.equal(h.verdict().status, 'ok');
+  });
+
+  test('a stale failed canary does not mark a later empty streak down', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_B } });
+    h.record('zillow', URL_A, true, 17);
+    h.record('zillow', URL_C, true, 17);
+    for (const url of failUrls(EMPTY_DOWN, 'first')) h.recordEmpty('zillow', url);
+    const first = h.dueCanary();
+    assert.ok(first);
+    h.recordCanary('zillow', first.url, false, 0, 'blocked');
+    const second = h.dueCanary();
+    assert.ok(second);
+    h.recordCanary('zillow', second.url, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').status, 'down');
+    c.advance(PHOTO_WINDOW_MS + MIN);
+    assert.equal(h.siteVerdict('zillow').status, 'ok', 'the empty streak aged out');
+    h.record('zillow', URL_A, true, 17);
+    for (const url of failUrls(EMPTY_DOWN, 'later')) h.recordEmpty('zillow', url);
+    const later = h.siteVerdict('zillow');
+    assert.equal(later.status, 'ok', 'a new streak needs a fresh canary');
+    assert.equal(later.canary.needed, true);
+    assert.ok(h.dueCanary());
   });
 
   test('only the sites arv-ai reads are judged: not homes.com, not others', () => {
@@ -193,6 +266,39 @@ describe('from real traffic', () => {
     assert.equal(down[0].site, 'zillow');
     assert.equal(down[0].to, 'down');
     assert.deepEqual(h.takeStatusChanges(), []);
+  });
+});
+
+describe('server wiring', () => {
+  test('recordScrapeSuccess maps settled no-photo pages onto health without marking Zillow down', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, NO_FIXED);
+    recordScrapeSuccess(h, 'zillow', URL_A, { photos: ['https://photos.zillowstatic.com/fp/a.jpg'], settled: true });
+    for (let i = 0; i < 8; i++) {
+      recordScrapeSuccess(h, 'zillow', `https://www.zillow.com/homedetails/n-${i}/${i}_zpid/`, { photos: [], settled: true });
+    }
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
+    assert.equal(h.siteVerdict('zillow').lastHour.noPhotos, 8);
+  });
+
+  test('recordScrapeFailure maps empty pages onto the empty streak', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_B } });
+    h.record('zillow', URL_A, true, 10);
+    for (const url of failUrls(EMPTY_DOWN, 'wire')) recordScrapeFailure(h, 'zillow', url, 'no content', true);
+    assert.equal(h.siteVerdict('zillow').canary.needed, true);
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
+  });
+
+  test('/health/redfin ignores Zillow: Redfin stays ok when only Zillow photos are down', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, NO_FIXED);
+    h.record('redfin', 'https://www.redfin.com/TX/Austin/1-Main-St/home/1', true, 20);
+    for (const url of failUrls(FAILURES_DOWN, 'z-only')) h.record('zillow', url, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').status, 'down');
+    assert.equal(h.siteVerdict('redfin').status, 'ok');
+    assert.equal(redfinPageStatus('ok', h.siteVerdict('redfin').status), 'ok');
+    assert.equal(redfinPageStatus('ok', 'down'), 'down');
   });
 });
 

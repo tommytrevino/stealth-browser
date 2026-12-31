@@ -1,6 +1,6 @@
 // Sentry is optional: with no SENTRY_DSN the SDK is never initialised and the rest of the app runs as before.
 import * as Sentry from '@sentry/node';
-import { scrubText, scrubValue, secretValues } from './sentry-scrub.js';
+import { scrubEvent, scrubText, scrubValue, secretValues } from './sentry-scrub.js';
 
 const dsn = process.env.SENTRY_DSN?.trim();
 
@@ -34,19 +34,10 @@ if (dsn && !Sentry.isInitialized()) {
       Sentry.expressIntegration(),
     ],
     beforeSend(event) {
-      const extras = secretValues();
-      if (event.message) event.message = scrubText(event.message, extras);
-      if (event.request) {
-        if (event.request.headers) event.request.headers = scrubValue(event.request.headers, extras) as typeof event.request.headers;
-        if (event.request.cookies) event.request.cookies = {};
-        if (event.request.data) event.request.data = scrubValue(event.request.data, extras);
-        if (event.request.query_string && typeof event.request.query_string === 'string') {
-          event.request.query_string = scrubText(event.request.query_string, extras);
-        }
-      }
-      if (event.extra) event.extra = scrubValue(event.extra, extras) as typeof event.extra;
-      if (event.contexts) event.contexts = scrubValue(event.contexts, extras) as typeof event.contexts;
-      return event;
+      return scrubEvent(event);
+    },
+    beforeBreadcrumb(breadcrumb) {
+      return scrubEvent(breadcrumb);
     },
     beforeSendLog(log) {
       const extras = secretValues();

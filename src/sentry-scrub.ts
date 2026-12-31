@@ -59,3 +59,8 @@ export function scrubValue(value: unknown, extras: readonly string[] = secretVal
   }
   return value;
 }
+
+/** Recursively scrub every string on a Sentry event, including exception values, frames, and breadcrumbs. */
+export function scrubEvent<T>(event: T, extras: readonly string[] = secretValues()): T {
+  return scrubValue(event, extras) as T;
+}

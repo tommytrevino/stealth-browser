@@ -6,6 +6,7 @@ import { Camoufox } from 'camoufox-js';
 import { request, type APIRequestContext, type Browser, type BrowserContext } from 'playwright-core';
 import { photosFromHtml, photosFromRenderedPage, type PhotoScope } from './listing-photos.js';
 import { FIXED_PROBE_URLS, PhotoHealth, type PhotoSite } from './photo-health.js';
+import { recordScrapeFailure, recordScrapeSuccess, redfinPageStatus } from './photo-record.js';
 import { captureException, emitHealthChange, emitLog, Sentry, sentryEnabled } from './instrument.js';
 import {
   bandwidthUsedBytes,
@@ -2789,14 +2790,11 @@ async function runPhotoCanary(): Promise<boolean> {
 }
 
 function recordPhotoOutcome(site: PhotoSite, url: string, result: ScrapeResult): void {
-  if (result.photos.length === 0 && result.settled) photoHealth.recordNoPhotos(site, url);
-  else if (result.photos.length === 0) photoHealth.recordEmpty(site, url, 'the page loaded with no listing photos');
-  else photoHealth.record(site, url, true, result.photos.length);
+  recordScrapeSuccess(photoHealth, site, url, result);
 }
 
 function recordPhotoFailure(site: PhotoSite, url: string, error: unknown, detail: string | null): void {
-  if (error instanceof EmptyPageError) photoHealth.recordEmpty(site, url, detail);
-  else photoHealth.record(site, url, false, 0, detail);
+  recordScrapeFailure(photoHealth, site, url, detail, error instanceof EmptyPageError);
 }
 
 function notePhotoHealthChanges(): void {
@@ -2828,7 +2826,7 @@ app.get('/health/photos/realtor', (_req: Request, res: Response) => siteHealth('
 function redfinResolverVerdict() {
   const actives = redfinVerdict();
   const photos = photoHealth.siteVerdict('redfin');
-  const status = actives.status === 'down' || photos.status === 'down' ? 'down' : actives.status;
+  const status = redfinPageStatus(actives.status as 'ok' | 'down' | 'degraded', photos.status);
   return {
     status,
     meaning: 'Redfin only: search/actives and Redfin listing photos. Zillow and Realtor are reported on /health/photos.',
