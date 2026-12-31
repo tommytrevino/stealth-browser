@@ -67,6 +67,7 @@ interface CanaryState {
   turn: number;
   failures: number;
   failedKeys: string[];
+  retiredKeys: string[]; // settled no-photos: scraping worked, listing is no longer a canary
 }
 
 interface SiteState {
@@ -244,23 +245,33 @@ export class PhotoHealth {
 
   recordCanary(site: PhotoSite, url: string, ok: boolean, photos: number, error: string | null): void {
     const s = this.state(site);
-    const passed = ok && photos > 0;
+    const key = listingKey(url);
     s.canary.at = this.now();
     s.canary.url = url;
-    s.canary.ok = passed;
-    s.canary.error = passed ? null : error ?? 'the canary listing loaded with no photos';
     s.canary.turn++;
-    if (passed) {
+    if (ok && photos > 0) {
+      s.canary.ok = true;
+      s.canary.error = null;
       s.canary.failures = 0;
       s.canary.failedKeys = [];
-      s.goodUrls = [...s.goodUrls.filter((u) => listingKey(u) !== listingKey(url)), url].slice(-GOOD_URLS_KEPT);
-    } else {
-      s.canary.failures++;
-      const key = listingKey(url);
-      if (!s.canary.failedKeys.includes(key)) s.canary.failedKeys.push(key);
-      // A canary listing that lost its own photos is not evidence the site is down: drop it and try another
-      s.goodUrls = s.goodUrls.filter((u) => listingKey(u) !== key);
+      s.goodUrls = [...s.goodUrls.filter((u) => listingKey(u) !== key), url].slice(-GOOD_URLS_KEPT);
+      return;
     }
+    // Success with zero photos means the listing record was read and the listing has none: scraping works.
+    // Rotate that listing out and try the next candidate; this is not a canary failure.
+    if (ok && photos === 0) {
+      s.canary.ok = null;
+      s.canary.error = error ?? 'the canary listing has no photos of its own';
+      if (!s.canary.retiredKeys.includes(key)) s.canary.retiredKeys.push(key);
+      s.goodUrls = s.goodUrls.filter((u) => listingKey(u) !== key);
+      return;
+    }
+    // Load failure, or an unsettled empty page: extraction did not work
+    s.canary.ok = false;
+    s.canary.error = error ?? 'the canary listing failed to load';
+    if (!s.canary.failedKeys.includes(key)) s.canary.failedKeys.push(key);
+    s.canary.failures = s.canary.failedKeys.length;
+    s.goodUrls = s.goodUrls.filter((u) => listingKey(u) !== key);
   }
 
   siteVerdict(site: PhotoSite): SiteVerdict {
@@ -334,10 +345,10 @@ export class PhotoHealth {
       );
     }
     const canaryNeeded = streakDown(empty, EMPTY_DOWN, EMPTY_RAW_DOWN);
-    const canaryFailed = canaryNeeded && s.canary.ok === false && s.canary.failures >= CANARY_FAILURES_DOWN;
+    const canaryFailed = canaryNeeded && s.canary.failedKeys.length >= CANARY_FAILURES_DOWN;
     if (canaryFailed) {
       reasons.push(
-        `listing pages loaded with no photos (${empty.unique} listings, ${empty.raw} attempts), and ${s.canary.failures} canary listings also failed (last: ${s.canary.error})`
+        `listing pages loaded with no photos (${empty.unique} listings, ${empty.raw} attempts), and ${s.canary.failedKeys.length} canary listings also failed (last: ${s.canary.error})`
       );
     } else if (canaryNeeded && s.canary.ok !== true) {
       reasons.push(
@@ -396,9 +407,10 @@ export class PhotoHealth {
     this.syncCanaryToStreak(s, empty);
     if (!streakDown(empty, EMPTY_DOWN, EMPTY_RAW_DOWN)) return false;
     if (s.canary.at === null) return true;
-    if (s.canary.ok === false && s.canary.failures < CANARY_FAILURES_DOWN) return true;
-    if (s.canary.ok === false) return now - s.canary.at >= PROBE_CONFIRM_MS;
-    return now - s.canary.at >= this.canaryRecheckMs;
+    if (s.canary.ok === true) return now - s.canary.at >= this.canaryRecheckMs;
+    if (s.canary.failedKeys.length >= CANARY_FAILURES_DOWN) return now - s.canary.at >= PROBE_CONFIRM_MS;
+    // One failed listing, or a canary that settled with no photos: try the next candidate now
+    return true;
   }
 
   private syncCanaryToStreak(s: SiteState, empty: StreakStats): void {
@@ -409,6 +421,7 @@ export class PhotoHealth {
       s.canary.error = null;
       s.canary.failures = 0;
       s.canary.failedKeys = [];
+      s.canary.retiredKeys = [];
       return;
     }
     if (s.canary.at !== null && empty.startedAt !== null && s.canary.at < empty.startedAt) {
@@ -418,6 +431,7 @@ export class PhotoHealth {
       s.canary.error = null;
       s.canary.failures = 0;
       s.canary.failedKeys = [];
+      s.canary.retiredKeys = [];
     }
   }
 
@@ -428,7 +442,7 @@ export class PhotoHealth {
   }
 
   private canaryUrls(s: SiteState): string[] {
-    const urls = this.knownPhotoUrls(s);
+    const urls = this.knownPhotoUrls(s).filter((u) => !s.canary.retiredKeys.includes(listingKey(u)));
     const unused = urls.filter((u) => !s.canary.failedKeys.includes(listingKey(u)));
     return unused.length > 0 ? unused : urls;
   }
@@ -442,7 +456,7 @@ export class PhotoHealth {
         goodUrls: [],
         fixedUrl: null,
         probe: { at: null, url: null, ok: null, error: null, failures: 0, turn: 0 },
-        canary: { at: null, url: null, ok: null, error: null, turn: 0, failures: 0, failedKeys: [] },
+        canary: { at: null, url: null, ok: null, error: null, turn: 0, failures: 0, failedKeys: [], retiredKeys: [] },
       };
       this.sites.set(site, s);
     }

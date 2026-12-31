@@ -12,18 +12,39 @@ const SECRET_ENV_NAMES = [
 const AUTH_HEADER = /^(authorization|cookie|set-cookie|x-api-key|proxy-authorization)$/i;
 const SECRET_KEY = /(pass(word)?|secret|token|api[_-]?key|auth|credential|cookie|dsn)/i;
 
+function addSecretForms(values: string[], value: string | undefined): void {
+  if (!value) return;
+  const forms = new Set<string>([value]);
+  try {
+    forms.add(decodeURIComponent(value));
+  } catch {
+    // value is not URI-encoded
+  }
+  try {
+    forms.add(encodeURIComponent(value));
+  } catch {
+    // value cannot be URI-encoded
+  }
+  for (const form of forms) {
+    if (form.length >= 4) values.push(form);
+  }
+}
+
 export function secretValues(): string[] {
   const values: string[] = [];
-  for (const name of SECRET_ENV_NAMES) {
-    const value = process.env[name];
-    if (value && value.length >= 4) values.push(value);
-  }
+  for (const name of SECRET_ENV_NAMES) addSecretForms(values, process.env[name]);
   const proxy = process.env.PROXY_URL;
   if (proxy) {
     try {
       const parsed = new URL(proxy);
-      if (parsed.username) values.push(decodeURIComponent(parsed.username));
-      if (parsed.password) values.push(decodeURIComponent(parsed.password));
+      addSecretForms(values, parsed.username);
+      addSecretForms(values, parsed.password);
+      // URL() decodes credentials; also keep the raw userinfo from the env value
+      const raw = proxy.match(/\/\/([^:/?#]+):([^@/?#]+)@/);
+      if (raw) {
+        addSecretForms(values, raw[1]);
+        addSecretForms(values, raw[2]);
+      }
     } catch {
       // PROXY_URL is not a URL; the raw value is already in the list
     }
@@ -33,8 +54,8 @@ export function secretValues(): string[] {
 
 export function scrubText(input: string, extras: readonly string[] = secretValues()): string {
   let out = input;
-  for (const secret of extras) {
-    if (!secret) continue;
+  const secrets = [...extras].filter(Boolean).sort((a, b) => b.length - a.length);
+  for (const secret of secrets) {
     out = out.split(secret).join('[Filtered]');
   }
   out = out.replace(/\/\/([^:/?#\s]+):([^@/?#\s]+)@/g, '//[Filtered]:[Filtered]@');

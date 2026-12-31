@@ -1,7 +1,7 @@
 import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import * as Sentry from '@sentry/node';
-import { scrubEvent, scrubText, scrubValue } from '../src/sentry-scrub.js';
+import { scrubEvent, scrubText, scrubValue, secretValues } from '../src/sentry-scrub.js';
 
 describe('Sentry scrubbing', () => {
   test('filters proxy credentials, bearer tokens, and named secrets', () => {
@@ -32,6 +32,16 @@ describe('Sentry scrubbing', () => {
     assert.equal(dumped.includes('proxy-pass'), false);
     assert.equal(dumped.includes('bd-token-value'), false);
     assert.equal(dumped.includes('ws-token-value'), false);
+  });
+
+  test('scrubs both encoded and decoded proxy credential forms', () => {
+    process.env.PROXY_URL = 'http://proxy-user:p%40ssword@proxy.example:8080';
+    const extras = secretValues();
+    assert.ok(extras.includes('p%40ssword'));
+    assert.ok(extras.includes('p@ssword'));
+    assert.equal(scrubText('login p%40ssword', extras), 'login [Filtered]');
+    assert.equal(scrubText('login p@ssword', extras), 'login [Filtered]');
+    delete process.env.PROXY_URL;
   });
 
   test('captureException does not send proxy credentials or API tokens', async () => {
