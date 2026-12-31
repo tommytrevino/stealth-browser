@@ -5,13 +5,14 @@
   "type": "module",
   "main": "dist/server.js",
   "scripts": {
-    "dev": "tsx src/server.ts",
+    "dev": "tsx --import ./src/instrument.ts src/server.ts",
     "build": "tsc",
-    "start": "node dist/server.js",
+    "start": "node --import ./dist/instrument.js dist/server.js",
     "test": "node --import tsx --test test/*.test.ts",
     "fetch-browser": "camoufox-js fetch"
   },
   "dependencies": {
+    "@sentry/node": "^11.30.0",
     "camoufox-js": "^0.11.5",
     "express": "^4.18.2",
     "playwright-core": "^1.53.1"

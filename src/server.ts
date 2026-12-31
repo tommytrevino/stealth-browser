@@ -1,10 +1,12 @@
+import './instrument.js';
 import express, { Request, Response } from 'express';
 import { randomInt, randomUUID } from 'crypto';
 import { readdirSync, readFileSync } from 'fs';
 import { Camoufox } from 'camoufox-js';
 import { request, type APIRequestContext, type Browser, type BrowserContext } from 'playwright-core';
 import { photosFromHtml, photosFromRenderedPage, type PhotoScope } from './listing-photos.js';
-import { FIXED_PROBE_URLS, PhotoHealth } from './photo-health.js';
+import { FIXED_PROBE_URLS, PhotoHealth, type PhotoSite } from './photo-health.js';
+import { captureException, emitHealthChange, emitLog, Sentry, sentryEnabled } from './instrument.js';
 import {
   bandwidthUsedBytes,
   getPlans,
@@ -321,7 +323,8 @@ function deriveStatus(): string {
   if (scrapeHistory.length === 0) return 'ok';
 
   const rolling = getRollingStats();
-  const targets = Object.keys(rolling).filter((t) => rolling[t].attempts > 0);
+  const targets = Object.keys(rolling).filter((t) => rolling[t].attempts > 0 && t !== 'realtor');
+  if (targets.length === 0) return 'ok';
   const totalSuccesses = targets.reduce((sum, t) => sum + rolling[t].successes, 0);
 
   if (totalSuccesses === 0) {
@@ -330,6 +333,8 @@ function deriveStatus(): string {
 
   let degraded = false;
   for (const t of targets) {
+    // Realtor is a fallback: arv-ai still gets photos from Redfin and Zillow when it is blocked
+    if (t === 'realtor') continue;
     // If a specific target has at least 3 attempts but 0 successes, the service is degraded
     if (rolling[t].attempts >= 3 && rolling[t].successes === 0) {
       degraded = true;
@@ -379,7 +384,7 @@ class RequestTrace {
   }
 
   log(status: number) {
-    console.log(JSON.stringify({
+    const line = {
       msg: 'request_trace',
       endpoint: this.endpoint,
       site: this.site,
@@ -391,7 +396,21 @@ class RequestTrace {
       totalMs: Date.now() - this.startedAt,
       notes: this.notes,
       steps: this.steps,
-    }));
+    };
+    console.log(JSON.stringify(line));
+    // Successful traces stay on stdout. Failures go to Sentry so incidents can be reconstructed without 8,000 lines/day.
+    if (status >= 400 || this.reason !== 'ok') {
+      emitLog(status >= 500 ? 'error' : 'warn', 'request_trace', {
+        endpoint: this.endpoint,
+        site: this.site,
+        url: this.url,
+        status,
+        reason: this.reason,
+        error: this.error,
+        photos: this.photos,
+        total_ms: line.totalMs,
+      });
+    }
   }
 }
 
@@ -571,7 +590,7 @@ function getLaunchOptionsForAttempt(attempt: number): Record<string, any> {
     } else {
       options.proxy.username = `${cleanUsername}-session-${randomId}`;
     }
-    console.log(`[Scraper] Attempt ${attempt}: Using proxy session username ${options.proxy.username}`);
+    console.log(`[Scraper] Attempt ${attempt}: Using a rotating proxy session`);
   }
   return options;
 }
@@ -734,6 +753,8 @@ export interface ScrapeResult {
   // 'listing' when the photos were read from the page's own record of the listing (Zillow, Realtor), 'page' when they
   // are every photo URL of the site's CDN on the page (src/listing-photos.ts)
   photoScope: PhotoScope;
+  // True when an empty photo list is the listing's own answer (its record was read and holds none)
+  settled: boolean;
   daysOnMarket: number | null;
   listPrice: number | null;
   saleHistory: SaleHistoryEntry[];
@@ -913,6 +934,7 @@ async function scrapeWithBrightData(url: string, attempt: number, trace: Request
     return {
       photos: page.photos,
       photoScope: page.photoScope,
+      settled: page.settled,
       ...metadata
     };
   } catch (err) {
@@ -991,6 +1013,7 @@ async function scrapeWithFastGet(
             return {
               photos: page.photos,
               photoScope: page.photoScope,
+              settled: page.settled,
               ...metadata
             };
           }
@@ -1119,6 +1142,7 @@ async function scrapePhotosAttempt(
             return {
               photos: page.photos,
               photoScope: page.photoScope,
+              settled: page.settled,
               ...metadata
             };
           }
@@ -1218,6 +1242,7 @@ async function renderListingPage(
   return {
     photos: found.photos,
     photoScope: found.photoScope,
+    settled: found.settled,
     ...metadata
   };
 }
@@ -1390,7 +1415,9 @@ app.post('/scrape', async (req: Request, res: Response) => {
   try {
     const result = await scrapePhotosWithTimeout(url, trace, clientClosed.signal);
     trace.photos = result.photos.length;
-    if (photoSite) photoHealth.record(photoSite, url, true, result.photos.length);
+    if (photoSite) recordPhotoOutcome(photoSite, url, result);
+    notePhotoHealthChanges();
+    if (photoHealth.dueCanary()) void runPhotoProbe();
     res.json(result);
   } catch (error) {
     trace.error = errorDetail(error);
@@ -1402,7 +1429,12 @@ app.post('/scrape', async (req: Request, res: Response) => {
       return;
     }
     console.error(`[Scraper] Scrape failed for ${url}:`, error);
-    if (photoSite) photoHealth.record(photoSite, url, false, 0, trace.error);
+    if (photoSite) recordPhotoFailure(photoSite, url, error, trace.error);
+    notePhotoHealthChanges();
+    if (photoHealth.dueCanary()) void runPhotoProbe();
+    if (!(error instanceof TargetBlockedError) && !(error instanceof CircuitOpenError)) {
+      captureException(error);
+    }
 
     if (error instanceof CircuitOpenError) {
       trace.reason = 'circuit_open';
@@ -2557,6 +2589,9 @@ app.post('/fetch', async (req: Request, res: Response) => {
     return res.status(200).json({ status: 200, data: result.data });
   } catch (error) {
     console.error(`[Fetcher] Fetch failed for ${url}:`, error);
+    if (!(error instanceof TargetBlockedError) && !(error instanceof CircuitOpenError) && !(error instanceof InvalidResponseError)) {
+      captureException(error);
+    }
     trace.error = errorDetail(error);
 
     if (error instanceof CircuitOpenError) {
@@ -2708,6 +2743,7 @@ let photoProbeRunning = false;
 
 async function runPhotoProbe(): Promise<void> {
   if (photoProbeRunning) return;
+  if (await runPhotoCanary()) return;
   const due = photoHealth.dueProbe();
   if (!due) return;
   photoProbeRunning = true;
@@ -2724,31 +2760,92 @@ async function runPhotoProbe(): Promise<void> {
     photoHealth.recordProbe(due.site, due.url, false, 0, trace.error);
   } finally {
     photoProbeRunning = false;
+    notePhotoHealthChanges();
     trace.log(status);
   }
 }
 
-// Actives (the Redfin searches) and photos together: down if either is
-function resolverVerdict() {
-  const actives = redfinVerdict();
+async function runPhotoCanary(): Promise<boolean> {
+  const due = photoHealth.dueCanary();
+  if (!due) return false;
+  photoProbeRunning = true;
+  const trace = new RequestTrace('/probe', due.url, due.site);
+  let status = 200;
+  try {
+    const result = await scrapePhotosWithTimeout(due.url, trace);
+    trace.photos = result.photos.length;
+    photoHealth.recordCanary(due.site, due.url, true, result.photos.length, result.photos.length === 0 ? 'the canary listing has no photos' : null);
+  } catch (err) {
+    status = err instanceof TargetBlockedError || err instanceof CircuitOpenError ? err.status : 500;
+    trace.reason = 'canary_failed';
+    trace.error = errorDetail(err);
+    photoHealth.recordCanary(due.site, due.url, false, 0, trace.error);
+  } finally {
+    photoProbeRunning = false;
+    notePhotoHealthChanges();
+    trace.log(status);
+  }
+  return true;
+}
+
+function recordPhotoOutcome(site: PhotoSite, url: string, result: ScrapeResult): void {
+  if (result.photos.length === 0 && result.settled) photoHealth.recordNoPhotos(site, url);
+  else if (result.photos.length === 0) photoHealth.recordEmpty(site, url, 'the page loaded with no listing photos');
+  else photoHealth.record(site, url, true, result.photos.length);
+}
+
+function recordPhotoFailure(site: PhotoSite, url: string, error: unknown, detail: string | null): void {
+  if (error instanceof EmptyPageError) photoHealth.recordEmpty(site, url, detail);
+  else photoHealth.record(site, url, false, 0, detail);
+}
+
+function notePhotoHealthChanges(): void {
+  for (const change of photoHealth.takeStatusChanges()) emitHealthChange(change);
+}
+
+function sendHealth(res: Response, status: 'ok' | 'down' | 'degraded', body: unknown): void {
+  res.status(status === 'ok' ? 200 : 503).json(body);
+}
+
+// Overall listing-photo health: 503 only when every primary source (Redfin and Zillow) is down. Realtor is a fallback
+// and never fails this page.
+app.get('/health/photos', (_req: Request, res: Response) => {
   const photos = photoHealth.verdict();
+  sendHealth(res, photos.status, photos);
+});
+
+function siteHealth(site: PhotoSite, res: Response): void {
+  const verdict = photoHealth.siteVerdict(site);
+  sendHealth(res, verdict.status, verdict);
+}
+
+app.get('/health/photos/redfin', (_req: Request, res: Response) => siteHealth('redfin', res));
+app.get('/health/photos/zillow', (_req: Request, res: Response) => siteHealth('zillow', res));
+app.get('/health/photos/realtor', (_req: Request, res: Response) => siteHealth('realtor', res));
+
+// Redfin only: search/actives plus Redfin listing photos. Zillow and Realtor no longer affect this page. The existing
+// Sentry uptime monitor can stay here; add /health/photos and /health/photos/zillow for the rest.
+function redfinResolverVerdict() {
+  const actives = redfinVerdict();
+  const photos = photoHealth.siteVerdict('redfin');
   const status = actives.status === 'down' || photos.status === 'down' ? 'down' : actives.status;
   return {
     status,
+    meaning: 'Redfin only: search/actives and Redfin listing photos. Zillow and Realtor are reported on /health/photos.',
     reasons: [...actives.reasons.map((r) => `actives: ${r}`), ...photos.reasons.map((r) => `photos: ${r}`)],
     actives,
     photos,
   };
 }
 
-// What the uptime monitor checks, and emails about when it isn't 200: 200 when Redfin searches and listing photos work
-// and nothing needs a person, 503 with the reasons otherwise. ?test=down always answers 503, to check that the email
-// arrives.
+// What the uptime monitor checks, and emails about when it isn't 200: 200 when Redfin searches and Redfin listing
+// photos work and nothing needs a person, 503 with the reasons otherwise. ?test=down always answers 503, to check that
+// the email arrives.
 app.get('/health/redfin', (req: Request, res: Response) => {
   if (req.query.test === 'down') {
     return res.status(503).json({ status: 'down', reasons: ['a test: /health/redfin?test=down always answers 503'] });
   }
-  const verdict = resolverVerdict();
+  const verdict = redfinResolverVerdict();
   res.status(verdict.status === 'ok' ? 200 : 503).json(verdict);
 });
 
@@ -2766,3 +2863,7 @@ void lanePool
     }, Math.min(PROBE_INTERVAL_MS, 60 * 1000)).unref();
     setInterval(() => void runPhotoProbe(), PHOTO_PROBE_TICK_MS).unref();
   });
+
+if (sentryEnabled) {
+  Sentry.setupExpressErrorHandler(app);
+}

@@ -12,4 +12,4 @@ sleep 1
 export DISPLAY=:99
 
 # Start Node server in place of this shell, as tini's child (tini is PID 1 and reaps orphans)
-exec node dist/server.js
+exec node --import ./dist/instrument.js dist/server.js

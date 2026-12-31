@@ -184,7 +184,20 @@ describe("Realtor: only the listing's photo key", () => {
       delete state.propertyDetails;
     });
     assert.deepEqual(photosFromHtml(html, DEER_CREEK).photos, []);
+    assert.equal(photosFromHtml(html, DEER_CREEK).settled, false);
     assert.deepEqual(photosFromRenderedPage(DEER_CREEK, html, scriptsOf(html), imgsOf(html)).photos, []);
+  });
+
+  test("a listing whose record says photo_count 0: no photos, and that is the listing's answer", () => {
+    const html = withNextData(fixture('realtor-for-sale.html'), (data) => {
+      const details = data.props.pageProps.initialReduxState.propertyDetails;
+      details.photos = [];
+      details.photo_count = 0;
+      details.augmented_gallery = [];
+    });
+    const page = photosFromHtml(html, DEER_CREEK);
+    assert.deepEqual(page.photos, []);
+    assert.equal(page.settled, true);
   });
 });
 

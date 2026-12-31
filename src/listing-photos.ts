@@ -151,6 +151,22 @@ export function realtorListingKeys(html: string): string[] {
 }
 
 /**
+ * Whether Realtor's listing record was read, and whether an empty photo list is the listing's own answer.
+ *
+ * `photo_count` is on the same propertyDetails record as `photos`. A missing record is not settled: similar-homes cards
+ * still carry photo URLs, and those are not this listing's.
+ */
+export function realtorListingSettled(html: string, extractedPhotos: number): boolean {
+  const details = nextData(html)?.props?.pageProps?.initialReduxState?.propertyDetails;
+  if (details === null || typeof details !== 'object') return false;
+  if (extractedPhotos > 0) return true;
+  const count = details.photo_count;
+  const listed = Array.isArray(details.photos) ? details.photos.length : null;
+  if (typeof count === 'number') return count === 0 && (listed === 0 || listed === null);
+  return listed === 0;
+}
+
+/**
  * The listing's photos among every rdcpix URL in `texts`, one per photo at its best resolution.
  *
  * The keys come from `html` alone, the page's record; the URLs may come from anywhere on the page, its scripts and its
@@ -214,7 +230,8 @@ export function photosFromHtml(html: string, url: string): PagePhotos {
     return { photos: own?.photos ?? [], photoScope: 'listing', settled: own?.settled ?? false };
   }
   if (site === 'realtor') {
-    return { photos: realtorListingPhotos(html), photoScope: 'listing', settled: false };
+    const photos = realtorListingPhotos(html);
+    return { photos, photoScope: 'listing', settled: realtorListingSettled(html, photos.length) };
   }
   const normalized = html.replace(/\\\//g, '/');
   return {
@@ -240,7 +257,8 @@ export function photosFromRenderedPage(
   const site = siteOf(url);
   if (site === 'zillow') return photosFromHtml(html, url);
   if (site === 'realtor') {
-    return { photos: realtorListingPhotos(html, [html, ...scriptTexts, ...imgs]), photoScope: 'listing', settled: false };
+    const photos = realtorListingPhotos(html, [html, ...scriptTexts, ...imgs]);
+    return { photos, photoScope: 'listing', settled: realtorListingSettled(html, photos.length) };
   }
   const fromHtml = photosFromHtml(html, url);
   const scripts = scriptTexts.join('\n').replace(/\\\//g, '/');

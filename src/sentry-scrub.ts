@@ -1,0 +1,61 @@
+// Strip secrets, proxy credentials, and tokens before anything leaves for Sentry.
+
+const SECRET_ENV_NAMES = [
+  'SENTRY_DSN',
+  'BRIGHTDATA_API_KEY',
+  'WEBSHARE_API_KEY',
+  'PHOTO_RESOLVER_TOKEN',
+  'CAMOFOX_ACCESS_KEY',
+  'PROXY_URL',
+];
+
+const AUTH_HEADER = /^(authorization|cookie|set-cookie|x-api-key|proxy-authorization)$/i;
+const SECRET_KEY = /(pass(word)?|secret|token|api[_-]?key|auth|credential|cookie|dsn)/i;
+
+export function secretValues(): string[] {
+  const values: string[] = [];
+  for (const name of SECRET_ENV_NAMES) {
+    const value = process.env[name];
+    if (value && value.length >= 4) values.push(value);
+  }
+  const proxy = process.env.PROXY_URL;
+  if (proxy) {
+    try {
+      const parsed = new URL(proxy);
+      if (parsed.username) values.push(decodeURIComponent(parsed.username));
+      if (parsed.password) values.push(decodeURIComponent(parsed.password));
+    } catch {
+      // PROXY_URL is not a URL; the raw value is already in the list
+    }
+  }
+  return values;
+}
+
+export function scrubText(input: string, extras: readonly string[] = secretValues()): string {
+  let out = input;
+  for (const secret of extras) {
+    if (!secret) continue;
+    out = out.split(secret).join('[Filtered]');
+  }
+  out = out.replace(/\/\/([^:/?#\s]+):([^@/?#\s]+)@/g, '//[Filtered]:[Filtered]@');
+  out = out.replace(/(Bearer\s+)[A-Za-z0-9._\-+=/]+/gi, '$1[Filtered]');
+  out = out.replace(/(Token\s+)[A-Za-z0-9._\-+=/]+/gi, '$1[Filtered]');
+  return out;
+}
+
+export function scrubValue(value: unknown, extras: readonly string[] = secretValues()): unknown {
+  if (typeof value === 'string') return scrubText(value, extras);
+  if (Array.isArray(value)) return value.map((item) => scrubValue(item, extras));
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
+      if (AUTH_HEADER.test(key) || SECRET_KEY.test(key)) {
+        out[key] = '[Filtered]';
+      } else {
+        out[key] = scrubValue(nested, extras);
+      }
+    }
+    return out;
+  }
+  return value;
+}
