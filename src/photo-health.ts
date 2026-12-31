@@ -21,16 +21,22 @@ const FALLBACK_SITES: ReadonlySet<PhotoSite> = new Set(['realtor']);
 // _ZILLOW and _REALTOR replace a site's list; each env var may be one URL or a comma-separated list.
 export const FIXED_PROBE_URLS: Record<PhotoSite, readonly string[]> = {
   redfin: [
+    // Passing production photo probe at 3:00 AM CT on 2026-12-31, and the original deploy default
     'https://www.redfin.com/TX/San-Antonio/11139-Ranger-Cavern-78254/home/48606101',
-    'https://www.redfin.com/TX/Austin/1519-Silver-Creek-Dr-75115/home/31911111',
+    // In test/listing-photos.test.ts; DeSoto, not Austin
+    'https://www.redfin.com/TX/Desoto/1519-Silver-Creek-Dr-75115/home/31911111',
   ],
   zillow: [
-    'https://www.zillow.com/homedetails/10426-Shire-Country-San-Antonio-TX-78254/69652400_zpid/',
+    // Passing production photo probe at 3:00 AM CT on 2026-12-31
     'https://www.zillow.com/homedetails/817-S-Pioneer-Dr-Abilene-TX-79605/53299787_zpid/',
+    // Original deploy default from 2026-12-09
+    'https://www.zillow.com/homedetails/10426-Shire-Country-San-Antonio-TX-78254/69652400_zpid/',
   ],
   realtor: [
+    // Production probe config; Realtor is currently blocked, so this URL is not a passing probe
     'https://www.realtor.com/realestateandhomes-detail/10706-Pharaoh-Run_San-Antonio_TX_78254_M98624-40772',
-    'https://www.realtor.com/realestateandhomes-detail/2508-Stutz-Pl_Midland_TX_79705_M75389-82590',
+    // In test/listing-photos.test.ts and the Realtor fixture
+    'https://www.realtor.com/realestateandhomes-detail/1625-Deer-Creek-Dr_Desoto_TX_75115_M77328-35468',
   ],
 };
 
@@ -376,9 +382,13 @@ export class PhotoHealth {
       reasons.push(
         `listing pages loaded with no photos (${empty.unique} listings, ${empty.raw} attempts); waiting to confirm with a canary listing that has photos`
       );
-    } else if (canaryNeeded && s.canary.ok === true) {
+    } else if (canaryNeeded && s.canary.ok === true && s.canary.error === null) {
       reasons.push(
         `listing pages loaded with no photos (${empty.unique} listings, ${empty.raw} attempts), but the canary listing still has photos`
+      );
+    } else if (canaryNeeded && s.canary.ok === true) {
+      reasons.push(
+        `listing pages loaded with no photos (${empty.unique} listings, ${empty.raw} attempts), and the canary listing loaded with no photos of its own`
       );
     }
     if (recent.length === 0 && s.probe.failures >= PROBE_FAILURES_DOWN) {

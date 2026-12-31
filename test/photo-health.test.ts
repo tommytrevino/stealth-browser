@@ -530,6 +530,24 @@ describe('the probe', () => {
     assert.deepEqual(h.dueCanary(), { site: 'zillow', url: URL_B });
   });
 
+  test('default canary URLs start with the production-proven listings and do not invent IDs', () => {
+    assert.equal(FIXED_PROBE_URLS.redfin[0], 'https://www.redfin.com/TX/San-Antonio/11139-Ranger-Cavern-78254/home/48606101');
+    assert.equal(FIXED_PROBE_URLS.zillow[0], 'https://www.zillow.com/homedetails/817-S-Pioneer-Dr-Abilene-TX-79605/53299787_zpid/');
+    assert.equal(FIXED_PROBE_URLS.realtor[0], 'https://www.realtor.com/realestateandhomes-detail/10706-Pharaoh-Run_San-Antonio_TX_78254_M98624-40772');
+    assert.ok(FIXED_PROBE_URLS.redfin.includes('https://www.redfin.com/TX/Desoto/1519-Silver-Creek-Dr-75115/home/31911111'));
+    assert.equal(FIXED_PROBE_URLS.redfin.some((url) => url.includes('/Austin/')), false);
+  });
+
+  test('a settled no-photo canary does not claim the listing still has photos', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_A } });
+    for (let i = 0; i < EMPTY_DOWN; i++) {
+      h.recordEmpty('zillow', `https://www.zillow.com/homedetails/reason-${i}/${990 + i}_zpid/`);
+    }
+    h.recordCanary('zillow', URL_A, true, 0, null);
+    assert.match(h.siteVerdict('zillow').reason ?? '', /canary listing loaded with no photos of its own/);
+  });
+
   test('PHOTO_PROBE_URL overrides accept a comma-separated list', () => {
     assert.deepEqual(parseProbeUrls(' https://a.example/1 , https://b.example/2 ', ['https://fallback.example/']), [
       'https://a.example/1',

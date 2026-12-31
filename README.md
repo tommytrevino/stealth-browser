@@ -28,7 +28,7 @@ Sentry uptime monitors:
 - A listing whose record says it has no photos is recorded as `no_photos`, not as an extraction failure.
 - Repeated requests for the same listing URL do not inflate a streak by themselves. A streak is detected from unique listing URLs **or** from sustained raw failures/empty pages across at least two listings.
 - After an empty streak, the site is **not** marked down until two canary checks fail to load or come back unsettled and empty. Those checks are distinct listings when two or more candidates exist; with a single candidate, the same listing failing twice at least 5 minutes apart counts. A canary that loads with settled no-photos proves scraping works: it is rotated out, does not count as a failure, and clears a canary-based down state. Canary retries back off for 5 minutes. If every candidate settles with no photos, the default URLs are retried after that backoff. Canary results expire with the streak.
-- `PHOTO_PROBE_URL_REDFIN`, `_ZILLOW`, and `_REALTOR` still override a site's default canary URLs, and may be a comma-separated list.
+- `PHOTO_PROBE_URL_REDFIN`, `_ZILLOW`, and `_REALTOR` still override a site's default canary URLs, and may be a comma-separated list. After deploy, check each default once via `/health/photos/{site}`.
 - Per-site JSON uses `status` (`ok`/`down`) and `fallback` (true for Realtor). The old `down` / `failsPage` fields are gone.
 - Idle sites are still probed on a URL that recently returned photos.
 
