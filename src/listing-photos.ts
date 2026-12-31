@@ -25,6 +25,10 @@ export interface PagePhotos {
   // True when `photos` is the listing's whole answer even if it is empty: its record was read and holds no photo of the
   // CDN's own (a Zillow listing whose one photo is Street View). False when the page could not be read for it.
   settled: boolean;
+  // How many photos the listing's own record says it has, Street View aside (Zillow's originalPhotos, Realtor's
+  // photo_count); null when the page holds no such count. Settled with no photos and `listed` above 0 means the record
+  // has photos the extraction could not read: what a photo host or format change looks like.
+  listed: number | null;
 }
 
 export type Site = 'zillow' | 'realtor' | 'redfin' | 'homes' | 'other';
@@ -67,6 +71,14 @@ export function zpidOf(url: string): string | null {
 }
 
 /** The widest JPEG of one photo, if Zillow serves it from its own photo CDN (a Street View image is not). */
+// A Zillow record's Street View image (Google Maps), which stands in for a listing with no photos of its own. A photo
+// whose sources are anywhere else, or that has none we can read, is the listing's own.
+function isStreetView(photo: any): boolean {
+  const sources = Object.values(photo?.mixedSources ?? {}).flat() as any[];
+  const urls = sources.map((source) => source?.url).filter((u): u is string => typeof u === 'string');
+  return urls.length > 0 && urls.every((u) => u.startsWith('https://maps.googleapis.com/'));
+}
+
 function widestZillowJpeg(photo: any): string | null {
   const sources = photo?.mixedSources?.jpeg;
   if (!Array.isArray(sources)) return null;
@@ -88,7 +100,10 @@ function widestZillowJpeg(photo: any): string | null {
  * is the listing's answer: only when its record lists exactly `photoCount` photos, so a record that came without its
  * gallery is not taken for a listing that has none.
  */
-export function zillowListingPhotos(html: string, url: string): { photos: string[]; settled: boolean } | null {
+export function zillowListingPhotos(
+  html: string,
+  url: string
+): { photos: string[]; settled: boolean; listed: number } | null {
   const zpid = zpidOf(url);
   if (zpid === null) return null;
   const raw = nextData(html)?.props?.pageProps?.componentProps?.gdpClientCache;
@@ -109,7 +124,8 @@ export function zillowListingPhotos(html: string, url: string): { photos: string
     const widest: (string | null)[] = property.originalPhotos.map(widestZillowJpeg);
     const photos = Array.from(new Set(widest.filter((u): u is string => u !== null)));
     const settled = photos.length > 0 || property.originalPhotos.length === property.photoCount;
-    return { photos, settled };
+    const listed = property.originalPhotos.filter((photo: any) => !isStreetView(photo)).length;
+    return { photos, settled, listed };
   }
   return null;
 }
@@ -148,6 +164,29 @@ export function realtorListingKeys(html: string): string[] {
     if (match) keys.add(match[1].toLowerCase());
   }
   return [...keys];
+}
+
+/**
+ * Whether Realtor's listing record was read, and whether an empty photo list is the listing's own answer.
+ *
+ * `photo_count` is on the same propertyDetails record as `photos`. A missing record is not settled: similar-homes cards
+ * still carry photo URLs, and those are not this listing's. Nor is a record without `photo_count`: an empty `photos`
+ * there can be a record that came without its gallery, as on Zillow, and settling it would skip the layers that could
+ * still find the photos.
+ */
+/** The photo count on Realtor's own record of the listing, or null when the page has none. */
+export function realtorListedPhotos(html: string): number | null {
+  const count = nextData(html)?.props?.pageProps?.initialReduxState?.propertyDetails?.photo_count;
+  return typeof count === 'number' ? count : null;
+}
+
+export function realtorListingSettled(html: string, extractedPhotos: number): boolean {
+  const details = nextData(html)?.props?.pageProps?.initialReduxState?.propertyDetails;
+  if (details === null || typeof details !== 'object') return false;
+  if (extractedPhotos > 0) return true;
+  if (details.photo_count !== 0) return false;
+  const listed = Array.isArray(details.photos) ? details.photos.length : null;
+  return listed === 0 || listed === null;
 }
 
 /**
@@ -211,16 +250,23 @@ export function photosFromHtml(html: string, url: string): PagePhotos {
   const site = siteOf(url);
   if (site === 'zillow') {
     const own = zillowListingPhotos(html, url);
-    return { photos: own?.photos ?? [], photoScope: 'listing', settled: own?.settled ?? false };
+    return { photos: own?.photos ?? [], photoScope: 'listing', settled: own?.settled ?? false, listed: own?.listed ?? null };
   }
   if (site === 'realtor') {
-    return { photos: realtorListingPhotos(html), photoScope: 'listing', settled: false };
+    const photos = realtorListingPhotos(html);
+    return {
+      photos,
+      photoScope: 'listing',
+      settled: realtorListingSettled(html, photos.length),
+      listed: realtorListedPhotos(html),
+    };
   }
   const normalized = html.replace(/\\\//g, '/');
   return {
     photos: withoutTrackers([...(normalized.match(REDFIN_PHOTO) || []), ...(normalized.match(HOMES_URL) || [])]),
     photoScope: 'page',
     settled: false,
+    listed: null,
   };
 }
 
@@ -240,7 +286,13 @@ export function photosFromRenderedPage(
   const site = siteOf(url);
   if (site === 'zillow') return photosFromHtml(html, url);
   if (site === 'realtor') {
-    return { photos: realtorListingPhotos(html, [html, ...scriptTexts, ...imgs]), photoScope: 'listing', settled: false };
+    const photos = realtorListingPhotos(html, [html, ...scriptTexts, ...imgs]);
+    return {
+      photos,
+      photoScope: 'listing',
+      settled: realtorListingSettled(html, photos.length),
+      listed: realtorListedPhotos(html),
+    };
   }
   const fromHtml = photosFromHtml(html, url);
   const scripts = scriptTexts.join('\n').replace(/\\\//g, '/');
@@ -249,5 +301,5 @@ export function photosFromRenderedPage(
     ...imgs.filter((src) => typeof src === 'string' && src.includes('ssl.cdn-redfin.com')),
     ...fromHtml.photos,
   ];
-  return { photos: withoutTrackers(photos), photoScope: 'page', settled: false };
+  return { photos: withoutTrackers(photos), photoScope: 'page', settled: false, listed: null };
 }
