@@ -44,6 +44,16 @@ describe('Sentry scrubbing', () => {
     delete process.env.PROXY_URL;
   });
 
+  test('lane and session usernames derived from PROXY_URL are scrubbed', () => {
+    process.env.PROXY_URL = 'http://acctname-us-rotate:pw1234@p.webshare.io:80';
+    const extras = secretValues();
+    assert.equal(scrubText('lanes: acctname-us-1, acctname-us-2', extras).includes('acctname'), false);
+    assert.equal(scrubText('user acctname-us-session-x1y2', extras).includes('acctname'), false);
+    process.env.PROXY_URL = 'http://user-rotate:pw1234@p.webshare.io:80';
+    assert.equal(scrubText('user agent', secretValues()), 'user agent', 'a short stem is not filtered');
+    delete process.env.PROXY_URL;
+  });
+
   test('captureException does not send proxy credentials or API tokens', async () => {
     const proxy = 'http://proxy-user:proxy-pass@proxy.example:8080';
     const brightData = 'bd-secret-token-value';

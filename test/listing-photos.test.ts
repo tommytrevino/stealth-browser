@@ -199,6 +199,19 @@ describe("Realtor: only the listing's photo key", () => {
     assert.deepEqual(page.photos, []);
     assert.equal(page.settled, true);
   });
+
+  test('a record with an empty photo list and no photo_count is not settled: its gallery may come later', () => {
+    const html = withNextData(fixture('realtor-for-sale.html'), (data) => {
+      const details = data.props.pageProps.initialReduxState.propertyDetails;
+      details.photos = [];
+      delete details.photo_count;
+      details.augmented_gallery = [];
+    });
+    const page = photosFromHtml(html, DEER_CREEK);
+    assert.deepEqual(page.photos, []);
+    assert.equal(page.settled, false, 'so the next layer still runs');
+    assert.equal(photosFromRenderedPage(DEER_CREEK, html, [], []).settled, false);
+  });
 });
 
 describe('Redfin: every Redfin photo URL on the page, as before', () => {

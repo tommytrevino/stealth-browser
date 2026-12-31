@@ -39,6 +39,10 @@ export function secretValues(): string[] {
       const parsed = new URL(proxy);
       addSecretForms(values, parsed.username);
       addSecretForms(values, parsed.password);
+      // Lane and session usernames are derived from it: "<stem>-rotate" becomes "<stem>-1", "<stem>-session-<id>".
+      // A short stem ("user") would blank out ordinary words, so only a distinctive one is filtered.
+      const stem = usernameStem(parsed.username);
+      if (stem.length >= 6) addSecretForms(values, stem);
       // URL() decodes credentials; also keep the raw userinfo from the env value
       const raw = proxy.match(/\/\/([^:/?#]+):([^@/?#]+)@/);
       if (raw) {
@@ -50,6 +54,11 @@ export function secretValues(): string[] {
     }
   }
   return values;
+}
+
+/** The account part of a proxy username, without the rotation or session suffix the server swaps. */
+export function usernameStem(username: string): string {
+  return username.replace(/(-session-|-sessionid-|-id-|-zone-).*$/i, '').replace(/-(rotate|\d+)$/i, '');
 }
 
 export function scrubText(input: string, extras: readonly string[] = secretValues()): string {

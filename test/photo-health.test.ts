@@ -1,5 +1,6 @@
-// When photo health calls a site down: per site, from real /scrape traffic first, from a canary before an empty
-// streak can fail the site, and from a probe only while a site is idle. Overall photo health fails only when every
+// When photo health calls a site down: per site, from real /scrape traffic first, from canaries when traffic is only
+// suspect (a short failure run, a long run of pages with no photos), and from a probe only while a site is idle. Once
+// down, a site stays down until a listing loads with photos. Overall photo health fails only when every
 // primary source (Redfin and Zillow) is down. Realtor is reported without failing overall health.
 //
 // Run: npm test. A fake clock stands in for time.
@@ -10,6 +11,7 @@ import {
   EMPTY_RAW_DOWN,
   FAILURES_DOWN,
   FAILURES_RAW_DOWN,
+  FAILURES_RAW_SUSPECT,
   CANARY_BACKOFF_MS,
   FIXED_PROBE_URLS,
   PHOTO_WINDOW_MS,
@@ -24,6 +26,10 @@ const MIN = 60 * 1000;
 const URL_A = 'https://www.zillow.com/homedetails/a/1_zpid/';
 const URL_B = 'https://www.zillow.com/homedetails/b/2_zpid/';
 const URL_C = 'https://www.zillow.com/homedetails/c/3_zpid/';
+const R_GOOD = 'https://www.redfin.com/TX/Dallas/1-Good-St-75201/home/1';
+const R_PROPERTY = 'https://www.redfin.com/TX/Dallas/2-Retry-St-75201/home/2';
+const R_FIXED_1 = 'https://www.redfin.com/TX/Dallas/3-Fixed-St-75201/home/3';
+const R_FIXED_2 = 'https://www.redfin.com/TX/Dallas/4-Fixed-St-75201/home/4';
 const NO_FIXED = { fixedUrls: {} };
 
 function clock() {
@@ -51,13 +57,49 @@ describe('from real traffic', () => {
     assert.equal(h.siteVerdict('zillow').status, 'ok');
   });
 
-  test('retries of the same listing URL do not mark the site down', () => {
+  test('retries of the same listing URL do not mark the site down by themselves', () => {
     const c = clock();
     const h = new PhotoHealth(c.now, NO_FIXED);
     for (let i = 0; i < 10; i++) h.record('zillow', URL_A, false, 0, 'Bright Data timed out');
     assert.equal(h.siteVerdict('zillow').failuresInARow, 1);
     assert.equal(h.siteVerdict('zillow').failuresRawInARow, 10);
     assert.equal(h.siteVerdict('zillow').status, 'ok');
+  });
+
+  test(`${FAILURES_RAW_SUSPECT} failures on one listing ask a canary; failing canaries mark the site down`, () => {
+    // Redfin answering every request with a CAPTCHA while the app retries one property
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { redfin: [R_FIXED_1, R_FIXED_2] } });
+    h.record('redfin', R_GOOD, true, 20);
+    for (let i = 0; i < 50; i++) h.record('redfin', R_PROPERTY, false, 0, 'HTTP 405 (CAPTCHA)');
+    const waiting = h.siteVerdict('redfin');
+    assert.equal(waiting.status, 'ok', 'not down on one listing alone');
+    assert.equal(waiting.canary.needed, true);
+    const first = h.dueCanary();
+    assert.ok(first);
+    h.recordCanary('redfin', first.url, false, 0, 'HTTP 405 (CAPTCHA)');
+    assert.equal(h.siteVerdict('redfin').status, 'ok', 'one failed canary');
+    c.advance(CANARY_BACKOFF_MS);
+    const second = h.dueCanary();
+    assert.ok(second);
+    assert.notEqual(second.url, first.url);
+    h.recordCanary('redfin', second.url, false, 0, 'HTTP 405 (CAPTCHA)');
+    const down = h.siteVerdict('redfin');
+    assert.equal(down.status, 'down');
+    assert.match(down.reason ?? '', /photo requests failed \(1 listings, 50 attempts\), and 2 canary checks failed too/);
+  });
+
+  test('a few failures on one listing with a passing canary stay ok: the listing is broken, not the site', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, NO_FIXED);
+    h.record('zillow', URL_B, true, 12);
+    for (let i = 0; i < 6; i++) h.record('zillow', URL_A, false, 0, 'HTTP 404');
+    const canary = h.dueCanary();
+    assert.deepEqual(canary, { site: 'zillow', url: URL_B });
+    h.recordCanary('zillow', URL_B, true, 12, null);
+    const v = h.siteVerdict('zillow');
+    assert.equal(v.status, 'ok');
+    assert.match(v.reason ?? '', /but the canary listing still loads with photos/);
   });
 
   test(`30 consecutive failures across 3 listings mark Zillow down (raw >= ${FAILURES_RAW_DOWN})`, () => {
@@ -104,12 +146,31 @@ describe('from real traffic', () => {
     assert.ok(v.reasons.some((r) => /^realtor \(a fallback, so this doesn't fail overall photo health\)/.test(r)));
   });
 
-  test('a quiet hour is not an outage: failures older than the window drop out', () => {
+  test('a quiet hour is not an outage: failures short of down drop out with the window', () => {
     const c = clock();
-    const h = new PhotoHealth(c.now, NO_FIXED);
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_B } });
+    for (const url of failUrls(2, 'old')) h.record('zillow', url, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').canary.needed, true);
+    c.advance(PHOTO_WINDOW_MS + MIN);
+    const v = h.siteVerdict('zillow');
+    assert.equal(v.status, 'ok');
+    assert.equal(v.canary.needed, false);
+    assert.equal(h.dueCanary(), null);
+  });
+
+  test('a site that went down stays down when its failures age out, until a listing loads with photos', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_B } });
     for (const url of failUrls(FAILURES_DOWN, 'old')) h.record('zillow', url, false, 0, 'blocked');
     assert.equal(h.siteVerdict('zillow').status, 'down');
+    assert.equal(h.takeStatusChanges().length, 1);
     c.advance(PHOTO_WINDOW_MS + MIN);
+    const held = h.siteVerdict('zillow');
+    assert.equal(held.status, 'down', 'nothing has loaded with photos since');
+    assert.match(held.reason ?? '', /until a listing loads with photos \(it went down when photo requests failed/);
+    assert.deepEqual(h.takeStatusChanges(), [], 'no false recovery');
+    assert.deepEqual(h.dueCanary(), { site: 'zillow', url: URL_B }, 'a canary checks for recovery');
+    h.recordCanary('zillow', URL_B, true, 14, null);
     assert.equal(h.siteVerdict('zillow').status, 'ok');
   });
 
@@ -123,7 +184,7 @@ describe('from real traffic', () => {
     assert.equal(h.siteVerdict('zillow').status, 'ok');
   });
 
-  test('a listing whose record says it has no photos is not an empty-page failure', () => {
+  test('listings whose record says they have no photos never mark a site down by themselves; a long run asks a canary', () => {
     const c = clock();
     const h = new PhotoHealth(c.now, NO_FIXED);
     h.record('zillow', URL_A, true, 17);
@@ -132,8 +193,13 @@ describe('from real traffic', () => {
     }
     const v = h.siteVerdict('zillow');
     assert.equal(v.status, 'ok');
-    assert.equal(v.emptyInARow, 0);
+    assert.equal(v.emptyInARow, EMPTY_DOWN + 4);
     assert.equal(v.lastHour.noPhotos, EMPTY_DOWN + 4);
+    assert.equal(v.canary.needed, true);
+    assert.deepEqual(h.dueCanary(), { site: 'zillow', url: URL_A });
+    h.recordCanary('zillow', URL_A, true, 17, null);
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
+    assert.match(h.siteVerdict('zillow').reason ?? '', /12 said the listing has none\), but the canary listing still loads with photos/);
   });
 
   test(`empty extraction: not down after ${EMPTY_DOWN} unique pages until two distinct canaries fail to load`, () => {
@@ -163,27 +229,29 @@ describe('from real traffic', () => {
     h.recordCanary('zillow', next.url, false, 0, 'blocked');
     const down = h.siteVerdict('zillow');
     assert.equal(down.status, 'down');
-    assert.match(down.reason ?? '', /canary checks also failed/);
+    assert.match(down.reason ?? '', /canary checks failed too/);
   });
 
-  test('cold start: one fixed canary returning settled no-photos twice does not mark Zillow down', () => {
+  test('cold start: one fixed canary loading with no photos is a failed check; twice 5+ minutes apart is down', () => {
     const c = clock();
     const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_A } });
     for (let i = 0; i < EMPTY_DOWN; i++) {
       h.recordEmpty('zillow', `https://www.zillow.com/homedetails/cold-${i}/${400 + i}_zpid/`);
     }
     assert.deepEqual(h.dueCanary(), { site: 'zillow', url: URL_A });
-    h.recordCanary('zillow', URL_A, true, 0, 'the canary listing has no photos');
-    h.recordCanary('zillow', URL_A, true, 0, 'the canary listing has no photos');
+    h.recordCanary('zillow', URL_A, true, 0, 'the canary listing loaded with no photos');
+    h.recordCanary('zillow', URL_A, true, 0, 'the canary listing loaded with no photos');
     const v = h.siteVerdict('zillow');
-    assert.equal(v.status, 'ok');
+    assert.equal(v.status, 'ok', 'two checks closer than the backoff count as one');
     assert.equal(v.canary.needed, true);
-    assert.equal(h.dueCanary(), null, 'canary retries back off after a settled no-photo result');
+    assert.equal(h.dueCanary(), null, 'canary retries back off after a failed check');
     c.advance(CANARY_BACKOFF_MS);
     assert.deepEqual(h.dueCanary(), { site: 'zillow', url: URL_A }, 'the default URL is retried after backoff');
+    h.recordCanary('zillow', URL_A, true, 0, 'the canary listing loaded with no photos');
+    assert.equal(h.siteVerdict('zillow').status, 'down');
   });
 
-  test('two known-good canaries that later lost their photos do not mark the site down', () => {
+  test('two known-good canaries that load with no photos mark the site down', () => {
     const c = clock();
     const h = new PhotoHealth(c.now, NO_FIXED);
     h.record('zillow', URL_A, true, 17);
@@ -194,14 +262,40 @@ describe('from real traffic', () => {
     const first = h.dueCanary();
     assert.ok(first);
     h.recordCanary('zillow', first.url, true, 0, null);
-    assert.equal(h.siteVerdict('zillow').status, 'ok');
+    assert.equal(h.siteVerdict('zillow').status, 'ok', 'one listing may really have lost its photos');
     c.advance(CANARY_BACKOFF_MS);
     const second = h.dueCanary();
     assert.ok(second);
     assert.notEqual(second.url, first.url);
     h.recordCanary('zillow', second.url, true, 0, null);
-    assert.equal(h.siteVerdict('zillow').status, 'ok');
-    assert.equal(h.dueCanary(), null, 'no default URLs remain to retry in this fixture');
+    const down = h.siteVerdict('zillow');
+    assert.equal(down.status, 'down');
+    assert.match(down.reason ?? '', /2 canary checks failed too \(last: the canary listing loaded with no photos\)/);
+  });
+
+  test('every page reading "no photos of its own" (photos moved to a new CDN host) is caught by canaries', () => {
+    // A Zillow listing whose photos are all off photos.zillowstatic.com/fp/ settles with no photos, so a CDN move
+    // makes every page look like a listing with none
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: FIXED_PROBE_URLS.zillow } });
+    h.record('zillow', URL_A, true, 17);
+    h.record('zillow', URL_B, true, 12);
+    let checks = 0;
+    for (let minute = 0; minute < 30; minute++) {
+      for (let i = 0; i < 4; i++) {
+        recordScrapeSuccess(h, 'zillow', `https://www.zillow.com/homedetails/cdn-${minute}-${i}/${1000 + minute * 4 + i}_zpid/`, { photos: [], settled: true });
+      }
+      const due = h.dueCanary();
+      if (due) {
+        checks++;
+        h.recordCanary('zillow', due.url, true, 0, 'the canary listing loaded with no photos');
+      }
+      c.advance(MIN);
+    }
+    const v = h.siteVerdict('zillow');
+    assert.equal(v.status, 'down');
+    assert.equal(v.lastHour.noPhotos, 120);
+    assert.ok(checks >= 2 && checks <= 30 / 5 + 1, `${checks} canary checks`);
   });
 
   test('retries of the same empty listing do not start a canary', () => {
@@ -249,9 +343,14 @@ describe('from real traffic', () => {
     }
     const v = h.siteVerdict('zillow');
     assert.equal(v.status, 'ok');
-    assert.equal(v.emptyInARow, 0);
+    assert.equal(v.emptyInARow, 6);
+    assert.equal(v.emptyRawInARow, 12);
     assert.equal(v.lastHour.noPhotos, 12);
-    assert.equal(h.dueCanary(), null);
+    // A run this long asks one canary; a listing known to have photos still has them, so nothing is down
+    const canary = h.dueCanary();
+    assert.deepEqual(canary, { site: 'zillow', url: URL_B });
+    h.recordCanary('zillow', URL_B, true, 22, null);
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
     assert.equal(h.siteVerdict('redfin').status, 'ok');
     assert.equal(h.verdict().status, 'ok');
   });
@@ -273,7 +372,7 @@ describe('from real traffic', () => {
     assert.equal(h.siteVerdict('zillow').status, 'ok');
   });
 
-  test('a stale failed canary does not mark a later empty streak down', () => {
+  test('a site down from canaries stays down after its traffic ages out, while canaries keep failing', () => {
     const c = clock();
     const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_B } });
     h.record('zillow', URL_A, true, 17);
@@ -287,9 +386,29 @@ describe('from real traffic', () => {
     assert.ok(second);
     h.recordCanary('zillow', second.url, false, 0, 'blocked');
     assert.equal(h.siteVerdict('zillow').status, 'down');
-    c.advance(PHOTO_WINDOW_MS + MIN);
-    assert.equal(h.siteVerdict('zillow').status, 'ok', 'the empty streak aged out');
+    h.takeStatusChanges();
+    for (let minute = 0; minute < 90; minute++) {
+      c.advance(MIN);
+      const due = h.dueCanary();
+      if (due) h.recordCanary('zillow', due.url, false, 0, 'blocked');
+      assert.equal(h.siteVerdict('zillow').status, 'down', `still down ${minute + 1} min later`);
+    }
+    assert.deepEqual(h.takeStatusChanges(), [], 'no false recovery');
+    assert.match(h.siteVerdict('zillow').reason ?? '', /canaries still fail \(last: blocked\)/);
+  });
+
+  test('a real listing with photos clears a held site; the next streak needs fresh canaries', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_B } });
     h.record('zillow', URL_A, true, 17);
+    h.record('zillow', URL_C, true, 17);
+    for (const url of failUrls(EMPTY_DOWN, 'first')) h.recordEmpty('zillow', url);
+    h.recordCanary('zillow', h.dueCanary()!.url, false, 0, 'blocked');
+    c.advance(CANARY_BACKOFF_MS);
+    h.recordCanary('zillow', h.dueCanary()!.url, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').status, 'down');
+    h.record('zillow', URL_A, true, 17);
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
     for (const url of failUrls(EMPTY_DOWN, 'later')) h.recordEmpty('zillow', url);
     const later = h.siteVerdict('zillow');
     assert.equal(later.status, 'ok', 'a new streak needs a fresh canary');
@@ -479,7 +598,7 @@ describe('the probe', () => {
     assert.ok(checks >= 2);
   });
 
-  test('all candidates returning settled no-photos, then a load failure, marks the site down', () => {
+  test('a default canary loading with no photos, then another failing to load, marks the site down', () => {
     const c = clock();
     const h = new PhotoHealth(c.now, { fixedUrls: { zillow: [URL_A, URL_B] } });
     for (let i = 0; i < EMPTY_DOWN; i++) {
@@ -488,24 +607,16 @@ describe('the probe', () => {
     const first = h.dueCanary();
     assert.ok(first);
     h.recordCanary('zillow', first.url, true, 0, null);
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
     c.advance(CANARY_BACKOFF_MS);
     const second = h.dueCanary();
     assert.ok(second);
-    h.recordCanary('zillow', second.url, true, 0, null);
-    assert.equal(h.siteVerdict('zillow').status, 'ok');
-    c.advance(CANARY_BACKOFF_MS);
-    const retry = h.dueCanary();
-    assert.ok(retry, 'default URLs are retried after every candidate settled with no photos');
-    h.recordCanary('zillow', retry.url, false, 0, 'blocked');
-    assert.equal(h.siteVerdict('zillow').status, 'ok');
-    c.advance(CANARY_BACKOFF_MS);
-    const again = h.dueCanary();
-    assert.ok(again);
-    h.recordCanary('zillow', again.url, false, 0, 'blocked');
+    assert.notEqual(second.url, first.url);
+    h.recordCanary('zillow', second.url, false, 0, 'blocked');
     assert.equal(h.siteVerdict('zillow').status, 'down');
   });
 
-  test('a settled canary clears a canary-based down state', () => {
+  test('only a canary with photos clears a canary-based down state', () => {
     const c = clock();
     const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_A } });
     for (let i = 0; i < EMPTY_DOWN; i++) {
@@ -517,6 +628,9 @@ describe('the probe', () => {
     assert.equal(h.siteVerdict('zillow').status, 'down');
     c.advance(CANARY_BACKOFF_MS);
     h.recordCanary('zillow', URL_A, true, 0, null);
+    assert.equal(h.siteVerdict('zillow').status, 'down', 'no photos is not a recovery');
+    c.advance(CANARY_BACKOFF_MS);
+    h.recordCanary('zillow', URL_A, true, 9, null);
     assert.equal(h.siteVerdict('zillow').status, 'ok');
   });
 
@@ -545,7 +659,26 @@ describe('the probe', () => {
       h.recordEmpty('zillow', `https://www.zillow.com/homedetails/reason-${i}/${990 + i}_zpid/`);
     }
     h.recordCanary('zillow', URL_A, true, 0, null);
-    assert.match(h.siteVerdict('zillow').reason ?? '', /canary listing loaded with no photos of its own/);
+    assert.match(h.siteVerdict('zillow').reason ?? '', /the last canary check failed \(the canary listing loaded with no photos\)/);
+  });
+
+  test('probe failures from before traffic resumed do not come back when that traffic ages out', () => {
+    const c = clock();
+    const h = new PhotoHealth(c.now, { fixedUrls: { zillow: URL_A } });
+    h.recordProbe('zillow', URL_A, false, 0, 'blocked');
+    c.advance(PROBE_CONFIRM_MS);
+    h.recordProbe('zillow', URL_A, false, 0, 'blocked');
+    assert.equal(h.siteVerdict('zillow').status, 'down');
+    // Traffic resumes, but only listings with no photos of their own: not yet proof photos work
+    for (let i = 0; i < 3; i++) h.recordNoPhotos('zillow', `https://www.zillow.com/homedetails/back-${i}/${1200 + i}_zpid/`);
+    assert.equal(h.siteVerdict('zillow').status, 'down');
+    assert.deepEqual(h.dueCanary(), { site: 'zillow', url: URL_A }, 'a canary checks for recovery');
+    h.recordCanary('zillow', URL_A, true, 15, null);
+    assert.equal(h.siteVerdict('zillow').status, 'ok');
+    c.advance(PHOTO_WINDOW_MS + MIN);
+    const later = h.siteVerdict('zillow');
+    assert.equal(later.status, 'ok', 'the old probe failures stay gone');
+    assert.equal(later.reason, null);
   });
 
   test('PHOTO_PROBE_URL overrides accept a comma-separated list', () => {

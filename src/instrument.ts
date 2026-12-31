@@ -21,7 +21,10 @@ if (dsn && !Sentry.isInitialized()) {
     dsn,
     environment: environmentName(),
     release: process.env.SENTRY_RELEASE,
-    tracesSampleRate: 0,
+    // No tracing, and above all no sentry-trace or baggage headers on outgoing requests. Without this the SDK adds them
+    // to every request Node sends, the scraper's included: a "Firefox" GET to Redfin or Zillow carrying Sentry headers
+    // (and the DSN's public key in baggage) is easy for a firewall to flag.
+    tracePropagationTargets: [],
     dataCollection: {
       userInfo: false,
       cookies: false,
@@ -43,9 +46,6 @@ if (dsn && !Sentry.isInitialized()) {
       const extras = secretValues();
       if (typeof log.message === 'string') log.message = scrubText(log.message, extras);
       if (log.attributes) log.attributes = scrubValue(log.attributes, extras) as typeof log.attributes;
-      // Successful scrape chatter stays on stdout; Sentry gets warnings, errors, and the events we emit ourselves
-      const message = typeof log.message === 'string' ? log.message : '';
-      if (message.includes('Using proxy session username')) return null;
       return log;
     },
   });

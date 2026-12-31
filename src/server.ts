@@ -1945,7 +1945,7 @@ class LanePool {
       for (const proxy of proxyUrlLaneProxies()) this.add('static', proxy, null);
       console.warn(`[Redfin] Lanes come from PROXY_URL: ${hasWebshareKey() ? "Webshare's API didn't answer" : 'WEBSHARE_API_KEY is not set'}`);
     }
-    console.log(`[Redfin] ${this.lanes.length} lane(s) from ${this.source}: ${this.lanes.map((l) => l.ip ?? l.proxy?.username ?? 'no proxy').join(', ')}. Replacing flagged IPs: ${REPLACE_MODE}`);
+    console.log(`[Redfin] ${this.lanes.length} lane(s) from ${this.source}: ${this.lanes.map((l) => l.ip ?? (l.proxy ? `PROXY_URL lane ${l.id}` : 'no proxy')).join(', ')}. Replacing flagged IPs: ${REPLACE_MODE}`);
     this.started = true;
     for (const lane of this.lanes) lane.refreshInBackground();
     setInterval(() => void this.sync(), LANE_SYNC_MS).unref();
@@ -2775,7 +2775,7 @@ async function runPhotoCanary(): Promise<boolean> {
   try {
     const result = await scrapePhotosWithTimeout(due.url, trace);
     trace.photos = result.photos.length;
-    photoHealth.recordCanary(due.site, due.url, true, result.photos.length, result.photos.length === 0 ? 'the canary listing has no photos' : null);
+    photoHealth.recordCanary(due.site, due.url, true, result.photos.length, result.photos.length === 0 ? 'the canary listing loaded with no photos' : null);
   } catch (err) {
     status = err instanceof TargetBlockedError || err instanceof CircuitOpenError ? err.status : 500;
     trace.reason = 'canary_failed';

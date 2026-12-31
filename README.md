@@ -25,9 +25,12 @@ Sentry uptime monitors:
 
 ## Photo health rules
 
-- A listing whose record says it has no photos is recorded as `no_photos`, not as an extraction failure.
-- Repeated requests for the same listing URL do not inflate a streak by themselves. A streak is detected from unique listing URLs **or** from sustained raw failures/empty pages across at least two listings.
-- After an empty streak, the site is **not** marked down until two canary checks fail to load or come back unsettled and empty. Those checks are distinct listings when two or more candidates exist; with a single candidate, the same listing failing twice at least 5 minutes apart counts. A canary that loads with settled no-photos proves scraping works: it is rotated out, does not count as a failure, and clears a canary-based down state. Canary retries back off for 5 minutes. If every candidate settles with no photos, the default URLs are retried after that backoff. Canary results expire with the streak.
+- Real traffic marks a site down by itself only when requests fail on many listings: 4 unique listing URLs in a row, or 8 failures in a row across at least 2 listings.
+- Weaker signs are suspicions that a **canary** settles: a listing known to have photos is scraped, and the site is down when two canary checks fail. The suspicions are a short failure run (2 listings, or 4 attempts even on one listing, such as Redfin answering every retry of one property with a CAPTCHA) and a long run of pages with no listing photos (8 listings, or 8 attempts across at least 2).
+- Pages whose record says the listing has no photos (`no_photos`) never mark a site down by themselves, but they count toward the no-photos run: a broken extraction, such as photos moving to a new CDN host, reads as "this listing has none" on every page.
+- A canary passes only when it loads **with photos**. Loading with no photos, settled or not, is a failed check. Two failed checks are on distinct listings when two or more candidates exist; with a single candidate, the same listing failing twice at least 5 minutes apart counts. Canary checks expire after an hour.
+- Once down, a site stays down until a listing loads with photos: from real traffic, a canary, or a probe. An outage does not read as recovered just because its requests aged out of the hour. While down, canaries recheck every 5 minutes (10 when no traffic is suspect).
+- Repeated requests for the same listing URL do not count as more listings.
 - `PHOTO_PROBE_URL_REDFIN`, `_ZILLOW`, and `_REALTOR` still override a site's default canary URLs, and may be a comma-separated list. After deploy, check each default once via `/health/photos/{site}`.
 - Per-site JSON uses `status` (`ok`/`down`) and `fallback` (true for Realtor). The old `down` / `failsPage` fields are gone.
 - Idle sites are still probed on a URL that recently returned photos.
@@ -40,4 +43,4 @@ Set on Railway (do not commit values):
 - `SENTRY_ENVIRONMENT` — optional. Defaults to `RAILWAY_ENVIRONMENT_NAME`, then `production`.
 - `SENTRY_RELEASE` — optional.
 
-The app sends warnings, errors, failed request traces, and a `photo_health_status_changed` event whenever a site or overall photo health changes. Secrets, proxy credentials, and tokens are scrubbed.
+The app sends warnings, errors, failed request traces, and a `photo_health_status_changed` event whenever a site or overall photo health changes. Secrets, proxy credentials (and the lane usernames derived from them), and tokens are scrubbed. Tracing is off, and no `sentry-trace` or `baggage` header is added to outgoing requests, so scraper traffic carries nothing from Sentry.

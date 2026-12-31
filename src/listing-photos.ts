@@ -154,16 +154,17 @@ export function realtorListingKeys(html: string): string[] {
  * Whether Realtor's listing record was read, and whether an empty photo list is the listing's own answer.
  *
  * `photo_count` is on the same propertyDetails record as `photos`. A missing record is not settled: similar-homes cards
- * still carry photo URLs, and those are not this listing's.
+ * still carry photo URLs, and those are not this listing's. Nor is a record without `photo_count`: an empty `photos`
+ * there can be a record that came without its gallery, as on Zillow, and settling it would skip the layers that could
+ * still find the photos.
  */
 export function realtorListingSettled(html: string, extractedPhotos: number): boolean {
   const details = nextData(html)?.props?.pageProps?.initialReduxState?.propertyDetails;
   if (details === null || typeof details !== 'object') return false;
   if (extractedPhotos > 0) return true;
-  const count = details.photo_count;
+  if (details.photo_count !== 0) return false;
   const listed = Array.isArray(details.photos) ? details.photos.length : null;
-  if (typeof count === 'number') return count === 0 && (listed === 0 || listed === null);
-  return listed === 0;
+  return listed === 0 || listed === null;
 }
 
 /**
